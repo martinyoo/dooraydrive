@@ -403,6 +403,30 @@ def test_set_sync_mode_explicit_set_clears_auto_tag(cfgdir, monkeypatch):
     assert cfg.load_config("a").sync_mode == "off"
 
 
+def test_leaving_sync_clears_that_folders_auto_notices(cfgdir, monkeypatch):
+    """sync 가 아니게 되면 자동 루프가 그 폴더를 다시 돌지 않는다 — 통지를 지울 성공
+    실행이 오지 않으므로 바꾸는 순간 지운다. 마커 정합(_set_mode)과 set_sync_mode 둘 다."""
+    from dooray_sync.auto import notify
+
+    sh = _sync_here()
+    ssm = _set_sync_mode_mod()
+    _mk_profile("a", _root(cfgdir, "a", marker=False), "sync")
+    _mk_profile("b", _root(cfgdir, "b", marker=True), "sync")
+    _mk_profile("c", _root(cfgdir, "c", marker=True), "sync")
+
+    notify.add("a", "conflicts", "충돌")
+    notify.add("b", "held", "보류")
+    notify.add("c", "error", "오류")
+
+    sh.reconcile_markers(sh._load_profiles())         # a: 마커 없음 → 자동 해제(off)
+    monkeypatch.setattr(sys, "argv", ["set_sync_mode.py", "b", "push"])
+    assert ssm.main() == 0
+    monkeypatch.setattr(sys, "argv", ["set_sync_mode.py", "c", "sync"])
+    assert ssm.main() == 0                            # sync 로 두는 것은 지우지 않는다
+
+    assert [i["profile"] for i in notify.load()] == ["c"]
+
+
 # ---------------------------------------------------------------------------
 # 자동 등록 유도 사슬 (2026-08-10 사용자 요구: 설치 때 폴더를 미리 정하지 않는다)
 # ---------------------------------------------------------------------------

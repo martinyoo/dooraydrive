@@ -81,6 +81,10 @@ def main() -> int:
     print(f"[{name}] sync_mode: {before[0]!r} → {p.sync_mode!r}")
     if p.sync_note != before[1]:
         print(f"[{name}] sync_note: {before[1]!r} → {p.sync_note!r}")
+    if mode != "sync":
+        # 자동 루프가 이 폴더를 다시 돌지 않는다 — 그 통지를 지울 성공 실행이 오지
+        # 않으므로 지금 지운다(dooray_sync/auto/notify.py docstring).
+        _sync_here._clear_auto_notices(name)
     if mode == "sync":
         # sync 전환 = 등록. '등록 = 루트에 마커 ON' 불변식(구현계획서 M2.5) —
         # 마커 없이 두면 다음 정합이 방금 켠 sync를 도로 해제한다(적대 검증 지적:

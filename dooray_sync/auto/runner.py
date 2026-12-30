@@ -28,13 +28,13 @@ import uuid
 from pathlib import Path
 
 from .. import __version__
-from ..config import config_path, db_path, load_auto
+from ..config import AUTO_DEFAULTS, config_path, db_path, load_auto
 from ..util.paths import ext_path
 from . import keys, notify
 from .day import current_day, starts_new_day
 from .day import parse_iso as _parse
 from .day import summary as day_summary
-from .state import AutoState, auto_dir
+from .state import AutoState, auto_dir, load_state
 
 __all__ = ["run_loop", "run_once", "decide", "Decision"]
 
@@ -57,6 +57,26 @@ def _now() -> _dt.datetime:
     return _dt.datetime.now()
 
 
+def auto_names() -> list[str] | None:
+    """config 에 적힌 자동 대상 이름(config 순서). **config 를 못 읽으면 None.**
+
+    판정(auto_sync=true AND sync_mode='sync')은 여기 한 곳이다. '대상 없음'([])과
+    '모름'(None)을 가르는 이유는 통지 거르기(notify.active)다 — 모를 때 다 숨기면
+    사람이 봐야 할 말이 사라지므로, 모르면 거르지 않는다.
+    """
+    import tomllib
+    try:
+        with open(ext_path(config_path()), "rb") as f:
+            doc = tomllib.load(f)
+    except (OSError, ValueError):
+        return None
+    return [
+        name for name, body in (doc.get("profile") or {}).items()
+        if isinstance(body, dict) and body.get("auto_sync") is True
+        and str(body.get("sync_mode") or "sync").strip().lower() == "sync"
+    ]
+
+
 def auto_profiles(only: list[str] | None = None) -> list[str]:
     """자동 대상 프로파일 이름(이름순). only가 있으면 그 교집합.
 
@@ -68,17 +88,7 @@ def auto_profiles(only: list[str] | None = None) -> list[str]:
     이름순 고정이 중요하다 — config 파일 순서에 실행 순서를 묶으면 문서상
     마지막 프로파일이 상습적으로 굶는다.
     """
-    import tomllib
-    try:
-        with open(ext_path(config_path()), "rb") as f:
-            doc = tomllib.load(f)
-    except (OSError, ValueError):
-        return []
-    names = [
-        name for name, body in (doc.get("profile") or {}).items()
-        if isinstance(body, dict) and body.get("auto_sync") is True
-        and str(body.get("sync_mode") or "sync").strip().lower() == "sync"
-    ]
+    names = auto_names() or []
     if only is not None:
         allow = {n.casefold() for n in only}
         names = [n for n in names if n.casefold() in allow]
@@ -473,8 +483,8 @@ def _note_outcome(st: AutoState, name: str, kind: str, msg: str,
     deferred = int(deletes.get("deferred") or 0)
     if deferred:
         notify.add(name, "deletes",
-                   f"삭제 {deferred}건이 임계를 넘어 보류됐습니다 - "
-                   f"폴더에서 직접 실행하면 계획을 보고 처리할 수 있습니다", ts=ts)
+                   f"삭제 {deferred}건이 확인을 기다립니다 - 자동 동기화 창에서 y 를 누르면 "
+                   f"목록을 보고 조금씩 나눠 지울 수 있습니다", ts=ts)
     else:
         notify.clear(name, "deletes")
 
@@ -558,6 +568,8 @@ def _write_status(st: AutoState, auto: dict, names: list[str],
             extra = backoff_tag(st, name, seen, float(auto["min_interval_sec"]), now)
         if _bulk_hold(st, name):
             extra += "  [대량 삭제 보류 — 동기화 멈춤]"
+        elif _delete_hold(st, name):
+            extra += f"  [삭제 {_delete_hold(st, name).get('count')}건 확인 대기]"
         when = f"{seen:%m-%d %H:%M}" if seen else "-"
         lines.append(f"  {name:12} 마지막 {when}  결과 {mark}{extra}")
     block = notify.format_block()
@@ -739,6 +751,140 @@ def _bulk_holds(st: AutoState, names: list[str]) -> list[str]:
     return [n for n in names if _bulk_hold(st, n)]
 
 
+# --------------------------------------------------------------------------
+# 무인 임계를 넘은 삭제 — 같은 창, 같은 y (2026-12-30 사용자 요구)
+# --------------------------------------------------------------------------
+# --max-auto-deletes(기본 5건)를 넘은 삭제는 계획에서 삭제만 떼어 두고 나머지는 동기화한다.
+# 그 폴더는 멈추지 않으므로 '대량 삭제 보류'와 상태를 섞지 않는다 — 보류 시각부터 주기를
+# 세거나(_due_at) 주기를 되돌리는(_release_bulk_hold) 일이 여기에는 없다. 같은 것은 묻는
+# 법뿐이다: 알림 → 대기 중 y → 목록 → 한 번 더 y/N → 임계 이하로 나눠 지우기.
+
+def _delete_hold(st: AutoState, name: str) -> dict | None:
+    hold = st.profile(name).get("delete_hold")
+    return hold if isinstance(hold, dict) else None
+
+
+def _holds(st: AutoState, names: list[str]) -> list[str]:
+    """이 창에서 y 로 처리할 것이 있는 프로파일 — 대량 삭제 보류와 임계 초과 삭제 둘 다."""
+    return [n for n in names if _bulk_hold(st, n) or _delete_hold(st, n)]
+
+
+def _update_delete_hold(st: AutoState, name: str, report: dict, now: _dt.datetime,
+                        extra: list[str]) -> dict | None:
+    """실행 보고로 '확인 대기 중인 삭제'를 세우거나 지운다. 세웠으면 그 내용.
+
+    끝까지 간 실행만 근거로 삼는다 — 네트워크 끊김·잠금 경합은 삭제를 세어 보지도 못했다.
+    대량 삭제로 멈췄으면 그쪽 질문이 이 삭제까지 포함하므로 여기 것은 지운다(한 폴더에
+    질문 둘이 겹치지 않게).
+    """
+    if "--dry-run" in extra:
+        return None
+    entry = st.profile(name)
+    outcome = str(report.get("outcome") or "")
+    if outcome == "aborted_bulk_delete":
+        if entry.pop("delete_hold", None):
+            notify.clear(name, "deletes")
+        return None
+    if outcome not in _GATE_PASSED:
+        return None
+    info = report.get("deletes") if isinstance(report.get("deletes"), dict) else {}
+    if info.get("open") == 0:
+        _lift_no(st, name)                  # 지울 것도, 확인 못 한 것도 없다 — 거절할 것이 없다
+    try:
+        count = int(info.get("deferred") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if count <= 0:
+        entry.pop("delete_hold", None)
+        return None
+    hold = {"count": count, "fp": str(info.get("deferred_fp") or ""),
+            "at": now.isoformat(timespec="seconds")}
+    entry["delete_hold"] = hold
+    if _said_no(st, name):
+        # 지문을 모른 채 한 '아니오'였으면 지금 지문으로 굳힌다 — 다음부터는 목록으로 견준다.
+        entry["deletes_no"] = hold["fp"] or entry["deletes_no"]
+    return hold
+
+
+# '아니오'(또는 나눠 지우다 멈춤)라는 답은 보류(delete_hold)와 **따로** 적는다(deletes_no).
+# 보류는 실행 보고가 세우고 지우는 '지금 몇 건'이고, 답은 사람 것이다. 함께 두었더니 조회가 한 번
+# 실패한 실행, 대량 삭제로 한 번 멈춘 실행, 다른 창의 `--auto now` 가 보류를 정리하면서 답까지
+# 지웠고, 다음 차례가 방금 지우지 말라고 한 것을 묻지 않고 지웠다(2026-12-30 검토에서 재현).
+# 거두는 때는 둘뿐이다: 사람이 '예'로 끝냈을 때, 그리고 끝까지 간 실행이 '끝나지 않은 삭제
+# 0건'(보고서 deletes.open)이라고 적었을 때.
+
+def _refusing(st: AutoState, name: str) -> bool:
+    return bool(st.profile(name).get("deletes_no"))
+
+
+def _said_no(st: AutoState, name: str) -> bool:
+    """바로 이 목록에 이미 '아니오'라고 했는가. 목록이 달라지면 다시 묻는다.
+
+    '-건수'는 목록의 지문을 모른 채 한 '아니오'다(대량 삭제 계획, 묶음 도중 Ctrl+C, 알림 뒤에
+    달라진 목록을 보고 한 답). 그때의 건수를 넘지 않으면 그 목록에서 남은 것으로 본다. 안 그러면
+    답한 것을 평시 주기마다 끝없이 다시 묻는다(세 번째 검토에서 재현)."""
+    hold = _delete_hold(st, name) or {}
+    said = str(st.profile(name).get("deletes_no") or "")
+    if said.startswith("-"):
+        return bool(hold) and said[1:].isdecimal() and int(hold.get("count") or 0) <= int(said[1:])
+    return bool(said and said == hold.get("fp"))
+
+
+def _note_no(st: AutoState, name: str) -> None:
+    """'아니오'를 적는다. 목록의 지문을 모르면(대량 삭제 계획) '-건수'로 적어 두고, 다음 보고가
+    지문으로 굳힌다(_update_delete_hold)."""
+    hold = _delete_hold(st, name) or _bulk_hold(st, name) or {}
+    _write_no(st, name, str(hold.get("fp") or f"-{int(hold.get('count') or 0)}"))
+
+
+def _write_no(st: AutoState, name: str, said: str) -> None:
+    st.profile(name)["deletes_no"] = said
+    if _bulk_hold(st, name):
+        # 이제 이 폴더는 삭제 없이 게이트를 지난다. 보류로 늘어난 주기(최대 x8)를 두면 '나머지는
+        # 다음 차례부터 동기화합니다'라고 해 놓고 몇 시간 뒤에야 돈다(세 번째 검토에서 재현).
+        st.profile(name)["fail_streak"] = 0
+        st.set_backoff_mult(name, 1.0)
+
+
+# 거절은 아니지만 다음에는 건수와 관계없이 묻는다 — '예'라고 했는데 사람이 못 본 것이 섞여
+# 남겨 두었거나, 전에 거절한 것에 '예'라고 했는데 끝까지 가지 못했다.
+_ASK_AGAIN = "?"
+
+
+def _lift_no(st: AutoState, name: str) -> None:
+    said = st.profile(name).pop("deletes_no", None)
+    if said:
+        st.lifted[name] = str(said)
+
+
+def _adopt_refusals(st: AutoState) -> None:
+    """다른 창(`synchere.bat --auto now`)에서 한 '아니오'를 가져온다.
+
+    자식을 띄우기 **직전마다** 부른다. 틱이 시작할 때 한 번만 읽으면, 앞 폴더가 도는 몇 분
+    사이에 한 거절을 같은 틱이 무시하고 지운다(2026-12-30 재검토에서 재현). 이 창이 방금
+    거둔 답은 디스크에 아직 남아 있으므로 되가져오지 않는다."""
+    disk = load_state().get("profiles")
+    for name, body in (disk.items() if isinstance(disk, dict) else ()):
+        said = str(body.get("deletes_no") or "") if isinstance(body, dict) else ""
+        if said and said != st.lifted.get(name) and not _refusing(st, name):
+            _write_no(st, name, said)
+
+
+def _save(st: AutoState) -> None:
+    """상태 저장. 파일을 통째로 다시 쓰므로, 그 사이 다른 창이 적은 거절을 먼저 가져온다."""
+    _adopt_refusals(st)
+    st.save()
+    st.lifted.clear()
+
+
+def _child_auto(st: AutoState, name: str, auto: dict) -> dict:
+    """'아니오'라고 답한 폴더는 답이 바뀔 때까지 무인 삭제를 0건으로.
+
+    임계는 '묻지 않고 지워도 되는 양'이다. 9건 중 5건을 지우고 멈추면 남은 4건은 임계 이하라,
+    그대로 돌리면 다음 차례가 **방금 지우지 말라고 한 것을** 조용히 지운다."""
+    return {**auto, "max_auto_deletes": 0} if _refusing(st, name) else auto
+
+
 _GATE_PASSED = frozenset({"ok", "no_changes", "partial"})
 
 
@@ -803,6 +949,59 @@ def _settle_bulk_holds(st: AutoState,
         at = _parse(str(hold.get("at") or ""))
         if at is not None and seen > at:
             _release_bulk_hold(st, name)
+
+
+def _settle_delete_holds(st: AutoState,
+                         last_sync: dict[str, _dt.datetime | None]) -> None:
+    """그 폴더의 synchere.bat 을 실행하면 임계 없이 돌아 남겨 둔 삭제까지 끝난다. 이 루프가
+    보류를 적은 **뒤에** last_sync_at 이 새로 찍혔으면 그 목록은 옛것이다 — 지우고, 남은
+    것이 있으면 다음 차례가 다시 적는다. '아니오'라는 답은 지우지 않는다 — `--auto now` 처럼
+    삭제를 남긴 채 끝난 실행도 시각을 찍으므로, 다 처리됐다는 증거가 아니다."""
+    for name, seen in last_sync.items():
+        hold = _delete_hold(st, name)
+        at = _parse(str(hold.get("at") or "")) if hold else None
+        if at is not None and seen is not None and seen > at:
+            st.profile(name).pop("delete_hold", None)
+            notify.clear(name, "deletes")
+
+
+def _print_delete_banner(st: AutoState, name: str, auto: dict) -> None:
+    """임계를 넘은 삭제를 알리고 묻는다. 이미 '아니오'라고 한 목록이면 한 줄로 줄인다 —
+    평시 주기(30분)마다 같은 질문을 다시 띄우면 다음 질문까지 안 읽게 된다."""
+    count, cap_n = (_delete_hold(st, name) or {}).get("count"), _batch_caps(auto)[0]
+    if _said_no(st, name):
+        print(f"    {name}: 삭제 {count}건은 그대로 둡니다(아니오로 답한 목록) — "
+              f"y 를 누르면 다시 보여 줍니다.")
+        return
+    print("    " + "-" * 62)
+    if st.profile(name).get("deletes_no") == _ASK_AGAIN:
+        print(f"    {name}: 삭제 {count}건을 지우지 않았습니다 — 지난번에 끝까지 지우지 못했거나 "
+              "그 목록과 달라진 것이 있어 다시 묻습니다.")
+    elif _refusing(st, name):
+        print(f"    {name}: 삭제 {count}건을 지우지 않았습니다 — 전에 '아니오'라고 답한 폴더라 "
+              "모두 묻습니다.")
+    else:
+        print(f"    {name}: 삭제 {count}건은 묻지 않고 지울 수 있는 양을 넘어 지우지 않았습니다.")
+    print("      나머지 변경은 동기화했습니다.")
+    print("    지울 목록을 볼까요? [y/N]")
+    print(f"      y — 목록을 보여 주고 한 번 더 묻습니다. '예'면 {cap_n}건 이하씩 나눠 지웁니다"
+          "(폴더는 쪼개지 않고 한 번에).")
+    print("      답하지 않으면 그대로 두고, 자동 동기화는 계속합니다.")
+    print("    " + "-" * 62)
+    keys.drain()
+
+
+def _batch_caps(auto: dict) -> tuple[int, int]:
+    """나눠 지울 때 한 묶음의 (건수, MB) — 묻지 않고 지울 수 있는 양과 같다. 0 이하(무인 삭제
+    금지)로 둔 PC 에서는 기본값을 쓴다 — 동의한 뒤의 속도 조절일 뿐 허용 범위가 아니다."""
+    out = []
+    for key in ("max_auto_deletes", "max_auto_delete_mb"):
+        try:
+            v = int(auto.get(key) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        out.append(v if v > 0 else int(AUTO_DEFAULTS[key]))
+    return out[0], out[1]
 
 
 def _print_bulk_banner(holds: list[tuple[str, dict | None]], *, key_hint: bool = True,
@@ -879,11 +1078,17 @@ def _flow_runner(name: str):
     """bulk_delete_flow 가 부를 자식 실행기 — 루프의 자식과 같은 규율(중립 작업 폴더,
     닫힌 stdin, 같은 환경). 콘솔 출력은 그대로 이 창에 나온다(사람이 계획을 본다)."""
     def run(args: list[str]) -> int:
+        global _OFFER_CANCEL
         cmd = [sys.executable, "-P", "-m", "dooray_sync.cli.main",
                args[0], "-p", name, *args[1:]]
         try:
             return subprocess.call(cmd, cwd=_neutral_cwd(), env=_child_env(),
                                    stdin=subprocess.DEVNULL)
+        except KeyboardInterrupt:
+            # `--auto now` 에는 신호 처리기가 없어 여기로 온다. 루프와 같은 길로 보낸다 —
+            # '멈춰'라는 답으로 적고, 흐름은 이 실행이 끝까지 못 간 것으로 마무리한다.
+            _OFFER_CANCEL = True
+            return 1
         except OSError as exc:
             print(f"    [오류] 자식 실행 실패 — {type(exc).__name__}: {exc}")
             return 1
@@ -899,10 +1104,11 @@ def _handle_bulk_holds(st: AutoState, auto: dict, names: list[str],
     Ctrl+C 면 남은 보류는 묻지 않는다 — 자리에 없는 사람에게 하나씩 5분씩 쓰지 않게.
     """
     global _OFFER_ACTIVE, _OFFER_CANCEL
-    holds = _bulk_holds(st, names)
+    holds = _holds(st, names)
     if not holds:
         return
     _end_idle()
+    _adopt_refusals(st)
     try:
         sh = _sync_here()
     except Exception as exc:   # noqa: BLE001 — 불러오기 실패가 루프를 죽이면 안 된다
@@ -914,26 +1120,43 @@ def _handle_bulk_holds(st: AutoState, auto: dict, names: list[str],
         return
     print()
     print("=" * 66)
-    print(f" 대량 삭제 보류 {len(holds)}개 — 하나씩 계획을 보여 주고 묻습니다.")
+    print(f" 삭제 보류 {len(holds)}개 폴더 — 하나씩 지울 목록을 보여 주고 묻습니다.")
     print(" 미리보기는 아무것도 바꾸지 않습니다. 답하는 동안 다른 폴더의 틱은 잠시 기다립니다.")
     print("=" * 66)
     base = ["--unattended", *[a for a in extra if a != "--dry-run"]]
     _OFFER_ACTIVE, _OFFER_CANCEL = True, False
+    name = ""
     try:
         for k, name in enumerate(holds, 1):
             if _OFFER_CANCEL:
                 break
-            hold = _bulk_hold(st, name) or {}
+            hold = _bulk_hold(st, name)
             print()
-            print(f"({k}/{len(holds)}) [{name}] {hold.get('why') or ''}")
+            what = (hold.get("why") or "") if hold else \
+                f"확인을 기다리는 삭제 {(_delete_hold(st, name) or {}).get('count')}건"
+            print(f"({k}/{len(holds)}) [{name}] {what}")
             answered = {"r": ""}
 
             def _ask(question: str, _a=answered) -> bool:
-                r = keys.ask(question, timeout=OFFER_ANSWER_TIMEOUT,
-                             cancelled=lambda: _OFFER_CANCEL)
+                global _OFFER_CANCEL
+                try:
+                    r = keys.ask(question, timeout=OFFER_ANSWER_TIMEOUT,
+                                 cancelled=lambda: _OFFER_CANCEL)
+                except KeyboardInterrupt:       # 신호 처리기가 없는 `--auto now`
+                    _OFFER_CANCEL, r = True, "cancel"
                 _a["r"] = r
                 return r == "yes"
 
+            if not hold:
+                grew = _handle_delete_hold(st, auto, name, sh, _ask, base, answered)
+                if answered["r"] in ("timeout", "cancel", "unavailable"):
+                    break
+                if not grew:
+                    continue
+                # 사람이 이미 이 폴더를 보고 있다 — y 를 한 번 더 누르게 하지 않고 이어서 묻는다.
+                print()
+                print(f"  [{name}] 대량 삭제 계획을 이어서 보여 드립니다.")
+                answered["r"] = ""
             result, rc = sh.bulk_delete_flow(
                 name, run=_flow_runner(name), ask=_ask, base=base,
                 report_path=str(auto_dir() / "last" / f"{name}.json"))
@@ -943,20 +1166,38 @@ def _handle_bulk_holds(st: AutoState, auto: dict, names: list[str],
                 kind, msg = _classify(rc, report)
                 _note_outcome(st, name, kind, msg, report, now)
                 _release_bulk_hold(st, name)
+                _lift_no(st, name)
             elif result == sh.BULK_NOTHING:
                 _release_bulk_hold(st, name)
                 print("  보류를 풉니다 — 다음 차례에 평소대로 동기화합니다.")
             else:
-                print("  보류는 그대로 둡니다 — 이 창에서 y 를 다시 누르면 다시 묻습니다.")
+                if _OFFER_CANCEL or answered["r"] in ("no", "cancel"):
+                    # 60건에 '아니오'(n·Enter·Esc·Ctrl+C)라고 하고 일부를 되살리면 남은 것이 임계
+                    # 아래로 내려온다. 그것도 거절한 것이다.
+                    _note_no(st, name)
+                    print(("  멈췄습니다 — 일부는 이미 휴지통으로 갔을 수 있습니다. 남은 것은 답이 바뀔 "
+                           "때까지 지우지 않고, " if answered["r"] == "yes" else
+                           "  지우지 않고 둡니다 — ")
+                          + "나머지 변경은 다음 차례부터 동기화합니다. 이 창에서 y 를 누르면 다시 "
+                            "묻습니다.")
+                else:
+                    if answered["r"] == "yes" and _refusing(st, name):
+                        st.profile(name)["deletes_no"] = _ASK_AGAIN     # 마지막 답은 '예'였다
+                    print("  보류는 그대로 둡니다 — 이 창에서 y 를 다시 누르면 다시 묻습니다.")
             if answered["r"] in ("timeout", "cancel", "unavailable"):
                 break
     except (Exception, KeyboardInterrupt) as exc:   # noqa: BLE001 — 루프는 죽지 않는다
+        if name and isinstance(exc, KeyboardInterrupt):
+            _note_no(st, name)          # 어느 자리에서 눌렀든 Ctrl+C 는 '그만'이다
         print()
         print(f"    (삭제 보류 처리를 마치지 못했습니다 — 보류는 그대로입니다: "
               f"{type(exc).__name__}: {exc})")
     finally:
         _OFFER_ACTIVE, _OFFER_CANCEL = False, False
-        st.save()
+        # 처리하는 동안 쌓인 키(y 다음에 친 Enter 등)는 다음 질문의 답이 아니다 — 남기면
+        # 대기 줄이 빈 Enter 를 '아니오'로 읽는다.
+        keys.drain()
+        _save(st)
         try:
             _write_status(st, auto, names, _now())
         except Exception:   # noqa: BLE001 — 상태 표시가 처리 결과를 뒤집지 않는다
@@ -964,9 +1205,93 @@ def _handle_bulk_holds(st: AutoState, auto: dict, names: list[str],
     print()
 
 
+BATCH_PAUSE_SEC = 3            # 묶음 사이에 멈출 틈
+
+
+def _keep_going(left: int, *, clock=time.monotonic, sleep=time.sleep) -> bool:
+    """묶음 사이 — n·Esc·Ctrl+C 면 멈춘다. 앞 묶음이 도는 동안 누른 n 도 여기서 읽힌다.
+
+    '예'는 이미 받았으므로 답이 없으면 계속한다. Enter 는 멈춤으로 읽지 않는다 — 앞 질문에
+    답하며 두 번 친 Enter 가 첫 묶음 뒤에 멈추게 하면 안 된다."""
+    print(f"    이어서 지웁니다 — 멈추려면 n 을 누르세요({left}건 남음).")
+    end = clock() + BATCH_PAUSE_SEC
+    try:
+        while True:
+            if _OFFER_CANCEL or any(c in _NO_KEYS for c in keys.drain()):
+                return False
+            if clock() >= end:
+                return True
+            sleep(0.1)
+    except KeyboardInterrupt:       # 신호 처리기가 없는 `--auto now`
+        return False
+
+
+def _handle_delete_hold(st: AutoState, auto: dict, name: str, sh, ask, base: list[str],
+                        answered: dict) -> bool:
+    """임계를 넘은 삭제 하나를 처리한다 — 목록 → y/N → 나눠 지우기. 보류의 끝은 마지막 실행의
+    보고가 정한다(남은 것이 있으면 그 건수로 다시 적힌다). 참을 돌려주면 대량 삭제 기준을 넘은
+    것이라, 부르는 쪽이 그쪽 질문을 이어서 연다.
+
+    사람이 멈췄으면(n·Esc·Ctrl+C) 흐름이 어떻게 끝났든 '아니오'로 적는다. Ctrl+C 는 같은
+    콘솔의 자식도 함께 죽이므로, 묶음이 도는 중의 멈춤은 '멈춤'이 아니라 '실패'로 돌아온다."""
+    cap_n, cap_mb = _batch_caps(auto)
+    result, rc, report, info = sh.gradual_delete_flow(
+        name, run=_flow_runner(name), ask=ask, base=base, max_count=cap_n, max_mb=cap_mb,
+        go_on=_keep_going, report_path=str(auto_dir() / "last" / f"{name}.json"))
+    now = _now()
+    quit_ = _OFFER_CANCEL or result == sh.BULK_STOPPED or (
+        result == sh.BULK_DECLINED and answered.get("r") in ("no", "cancel"))
+    partly = result == sh.BULK_DONE and info["done"] < info["total"]
+    if (partly or result == sh.BULK_FAILED) and any(c in _NO_KEYS for c in keys.drain()):
+        quit_ = True        # 묶음이 도는 동안 n 을 눌렀는데 그 묶음이 실패했거나 마지막이었다
+    if result in (sh.BULK_DONE, sh.BULK_STOPPED):
+        _lift_no(st, name)                                  # '예'라고 답했다
+        _note_outcome(st, name, *_classify(rc, report), report, now)
+        _update_delete_hold(st, name, report, now, [])
+    elif result == sh.BULK_NOTHING:
+        st.profile(name).pop("delete_hold", None)
+        _lift_no(st, name)
+        notify.clear(name, "deletes")
+    elif result == sh.BULK_GREW:
+        _update_delete_hold(st, name, report, now, [])
+        _update_bulk_hold(st, name, report, now, [])
+        _note_outcome(st, name, *_classify(rc, report), report, now)
+    elif result == sh.BULK_FAILED and _delete_hold(st, name):
+        # 앞 묶음이 끝나 last_sync_at 이 새로 찍혔을 수 있다. 보류 시각을 그대로 두면 다음 틱이
+        # '다른 데서 풀렸다'로 읽는다(_settle_delete_holds). 건수도 지운 만큼 줄이고, 지문은
+        # 비운다 — 남은 목록의 것이 아니다.
+        _delete_hold(st, name).update(at=now.isoformat(timespec="seconds"), fp="",
+                                      count=max(1, info["total"] - info["done"]))
+    if result == sh.BULK_NOTHING:
+        return False
+    if result == sh.BULK_DECLINED and quit_ and _delete_hold(st, name):
+        # 사람이 답한 것은 알림 때가 아니라 방금 본 목록이다 — 그 사이 되살렸을 수 있다.
+        _delete_hold(st, name).update(fp="", count=info["total"])
+    if quit_:
+        _note_no(st, name)
+        # 보류가 없으면(마지막 묶음에서 못 지운 것만 남음) 대기 줄은 키를 보지 않는다.
+        print("  남은 것은 답이 바뀔 때까지 지우지 않습니다 — "
+              + ("이 창에서 y 를 누르면 목록을 다시 보여 줍니다." if _holds(st, [name]) else
+                 "다음 차례가 목록을 다시 만들어 묻습니다."))
+        return False
+    if result == sh.BULK_FAILED and _refusing(st, name):
+        st.profile(name)["deletes_no"] = _ASK_AGAIN     # 마지막 답은 '예'였다
+    if info.get("unseen") and not _refusing(st, name):
+        # 못 본 것이 섞여 남겨 둔 것은 몇 건이든 다음에도 묻는다. 임계 이하라고 다음 차례가
+        # 조용히 지우면 방금 남겨 둔 까닭이 사라진다.
+        st.profile(name)["deletes_no"] = _ASK_AGAIN
+        print("  남은 것은 묻지 않고 지우지 않습니다 — 다음 차례가 목록을 다시 만들어 묻습니다.")
+    elif partly or result == sh.BULK_FAILED:
+        print("  남은 것은 다음 차례가 다시 보고, 많으면 다시 묻습니다.")
+    elif result in (sh.BULK_DECLINED, sh.BULK_PREVIEW_FAILED):
+        print("  이 창에서 y 를 누르면 목록을 다시 보여 줍니다.")
+    return result == sh.BULK_GREW
+
+
 def _idle_wait(st: AutoState, seconds: int, *, should_stop, only: list[str] | None,
                extra: list[str], clock=time.monotonic, sleep=time.sleep) -> None:
-    """틱 사이 대기. 대량 삭제 보류가 있을 때만 키를 보고, y 면 그 자리에서 처리한다.
+    """틱 사이 대기. 삭제 보류(대량 삭제·임계 초과)가 있을 때만 키를 보고, y 면 그 자리에서
+    처리한다.
 
     보류가 없으면 키를 읽지 않는다(예전 동작 그대로 — 쌓인 키는 건드리지 않는다).
     y 를 처리하고 나면 남은 대기를 버리고 다음 틱으로 간다 — 방금 처리한 결과를
@@ -977,13 +1302,18 @@ def _idle_wait(st: AutoState, seconds: int, *, should_stop, only: list[str] | No
     said_no = False
     line = ""
     while not should_stop() and clock() < end:
-        if names and _bulk_holds(st, names):
+        if names and _holds(st, names):
             answer, line = _first_answer(keys.drain(), line)
             if answer == "no" and not said_no:
                 # [y/N] 로 물었으니 N 에도 대답한다 — 아무 반응이 없으면 눌린 줄 모른다.
                 said_no = True
+                _adopt_refusals(st)
+                for n in _holds(st, names):
+                    _note_no(st, n)
+                _save(st)
                 _end_idle()
-                print("    보류된 채로 둡니다 — 이 창에서 y 를 누르면 언제든 다시 묻습니다.")
+                print("    보류된 채로 둡니다(지우지 않고 나머지만 동기화) — 이 창에서 y 를 누르면 "
+                      "언제든 다시 묻습니다.")
             if answer == "yes":
                 # 설정 파일이 잠깐 잠긴 순간(백신 검사·편집기 저장) y 를 눌러도 루프 전체가
                 # 죽으면 안 된다 — 틱과 같은 규율로 감싼다(2026-11-10 검토에서 재현).
@@ -1012,7 +1342,9 @@ def _tick(st: AutoState, extra: list[str], only: list[str] | None) -> None:
     last_sync = _last_sync_map(names)
     # 조회에 실패한 프로파일은 이번 틱 대상에서 뺀다(fail-closed).
     names = [n for n in names if n in last_sync]
+    _adopt_refusals(st)
     _settle_bulk_holds(st, last_sync)
+    _settle_delete_holds(st, last_sync)
     resting = _resting(st, names)
     d = decide(st, auto, names, now=now, last_sync=last_sync, resting=resting)
 
@@ -1025,7 +1357,7 @@ def _tick(st: AutoState, extra: list[str], only: list[str] | None) -> None:
         # 쉬는 프로파일은 '다음 동기화'에 넣지 않는다 — 그 차례는 이미 지난 시각이거나
         # '곧'이라, 넣으면 대기 줄이 오지 않을 동기화를 약속한다.
         nxt = _next_event(st, auto, [n for n in names if n not in resting], now)
-        held = _bulk_holds(st, names) if "--dry-run" not in extra else []
+        held = _holds(st, names) if "--dry-run" not in extra else []
         if held:
             nxt += f" | 삭제 보류 {len(held)}개: y/N"
         _print_idle(f"[{stamp}] 대기 중{nxt}")
@@ -1040,7 +1372,8 @@ def _tick(st: AutoState, extra: list[str], only: list[str] | None) -> None:
             print(f"  - {name}: 설정 문제로 쉬는 중(config가 바뀌면 자동 재개)")
             continue
         print(f"  - {name} 동기화 중...")
-        rc = _run_child(name, auto, extra)
+        _adopt_refusals(st)
+        rc = _run_child(name, _child_auto(st, name, auto), extra)
         report = _read_report(name)
         kind, msg = _classify(rc, report)
         # 보류 시각은 그 실행이 **끝난** 때다. 틱 시작 시각을 쓰면, 스윕에서 앞 프로파일이
@@ -1060,9 +1393,12 @@ def _tick(st: AutoState, extra: list[str], only: list[str] | None) -> None:
             when = _due_at(st, name, seen, interval, ended)
             _print_bulk_banner([(name, hold)], recheck={name: when}, now=ended)
         _note_outcome(st, name, kind, msg, report, now)
+        waiting = _update_delete_hold(st, name, report, ended, extra)
+        if waiting:
+            _print_delete_banner(st, name, auto)
 
     st.last_tick = now.isoformat(timespec="seconds")
-    st.save()
+    _save(st)
     _write_status(st, auto, names, now)
 
 
@@ -1088,7 +1424,8 @@ def run_once(*, only: list[str] | None = None, extra: list[str] | None = None) -
     now = _now()
     for name in names:
         print(f"  - {name} 동기화 중...")
-        rc = _run_child(name, auto, extra or [])
+        _adopt_refusals(st)
+        rc = _run_child(name, _child_auto(st, name, auto), extra or [])
         report = _read_report(name)
         _kind, msg = _classify(rc, report)
         print(f"    {name}: {msg}")
@@ -1100,20 +1437,37 @@ def run_once(*, only: list[str] | None = None, extra: list[str] | None = None) -
                        seen=_last_sync_or(name, None))
         _note_outcome(st, name, _kind, msg, report, now)
         _update_bulk_hold(st, name, report, ended, extra or [])
+        _update_delete_hold(st, name, report, ended, extra or [])
     # last_tick은 쓰지 않는다 — 이건 틱이 아니라 진단용 1회 실행이다. 여기서
     # 시각을 남기면 루프가 '방금 틱이 있었다'고 보고 기동 스윕을 건너뛴다.
     # 다음 실행 시각 판단은 상태 DB의 last_sync_at(과 연속 실패 중이면 위에서 남긴
     # last_attempt)이 하므로 잃는 정보도 없다.
-    st.save()
+    _save(st)
     _write_status(st, auto, names, now)
     # 손으로 띄운 1회 실행이라 사람이 화면 앞에 있다. 루프처럼 대기 중에 키를 볼 수
     # 없으니 한 번만 묻는다 — 답이 없으면(예약 실행 등) 시간이 지나 그냥 끝난다.
-    held = _bulk_holds(st, names)
+    held = _holds(st, names)
     if held and "--dry-run" not in (extra or []):
-        _print_bulk_banner([(n, _bulk_hold(st, n)) for n in held], key_hint=False)
-        if keys.ask("  지금 계획을 보고 처리할까요? [y/N]: ",
-                    timeout=OFFER_OPEN_TIMEOUT) == "yes":
+        bulk = [(n, _bulk_hold(st, n)) for n in held if _bulk_hold(st, n)]
+        if bulk:
+            _print_bulk_banner(bulk, key_hint=False)
+        for n in held:
+            if not _bulk_hold(st, n):
+                print(f"    {n}: 삭제 {_delete_hold(st, n).get('count')}건이 확인을 기다립니다"
+                      "(지우지 않았습니다).")
+        try:
+            said = keys.ask("  지금 계획을 보고 처리할까요? [y/N]: ", timeout=OFFER_OPEN_TIMEOUT)
+        except KeyboardInterrupt:
+            said = "cancel"
+        if said == "yes":
             _handle_bulk_holds(st, auto, names, extra or [])
+        elif said in ("no", "cancel"):
+            # 루프 창의 같은 질문과 같은 답이다 — 적지 않으면 일부를 되살린 뒤 남은 것이
+            # 임계 이하가 됐을 때 다음 차례가 묻지 않고 지운다(재검토에서 재현).
+            for n in _holds(st, names):
+                _note_no(st, n)
+            _save(st)
+            print("    지우지 않고 둡니다 — 답이 바뀔 때까지 지우지 않습니다.")
     return 0
 
 
@@ -1163,7 +1517,8 @@ def run_loop(*, only: list[str] | None = None, extra: list[str] | None = None) -
         start_names = auto_profiles(only)
         start_sync = _last_sync_map(start_names)
         _settle_bulk_holds(st, start_sync)
-        held = [n for n in _bulk_holds(st, start_names) if "--dry-run" not in (extra or [])]
+        _settle_delete_holds(st, start_sync)
+        held = [n for n in _holds(st, start_names) if "--dry-run" not in (extra or [])]
         at = _now()
         # 첫 틱이 곧바로 다시 돌릴 폴더(기동 스윕·이미 차례)는 여기서 묻지 않는다 — 그
         # 실행이 끝나면 새 알림이 나오고, 그 알림이 앞서 눌린 키를 버린다. 여기서 물으면
@@ -1172,12 +1527,16 @@ def run_loop(*, only: list[str] | None = None, extra: list[str] | None = None) -
         first = decide(st, auto, listed, now=at, last_sync=start_sync,
                        resting=_resting(st, listed)) if held else None
         show = [n for n in held if first is not None and n not in first.names]
-        if show:
+        bulk = [n for n in show if _bulk_hold(st, n)]
+        if bulk:
             _print_bulk_banner(
-                [(n, _bulk_hold(st, n)) for n in show],
+                [(n, _bulk_hold(st, n)) for n in bulk],
                 recheck={n: _due_at(st, n, start_sync.get(n),
-                                    float(auto["min_interval_sec"]), at) for n in show},
+                                    float(auto["min_interval_sec"]), at) for n in bulk},
                 now=at)
+        for n in show:
+            if n not in bulk:
+                _print_delete_banner(st, n, auto)
     except Exception as exc:   # noqa: BLE001 — 안내 실패가 루프를 막지 않는다
         print(f"    (삭제 보류 안내를 건너뜀 — {type(exc).__name__}: {exc})")
 

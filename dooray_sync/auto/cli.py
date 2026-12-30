@@ -168,6 +168,13 @@ def _turn_off(names: list[str], all_: bool) -> int:
         p.auto_sync = False
         save_config(p)
         changed.append(name)
+        # 자동에서 빠지면 루프가 이 폴더를 다시 돌지 않는다 — 통지를 지울 '다음 성공
+        # 실행'이 오지 않으므로 여기서 지운다(notify 모듈 docstring).
+        try:
+            from . import notify
+            notify.clear(name)
+        except Exception:      # noqa: BLE001 — 통지 정리가 해제를 막지 않는다
+            pass
 
     if changed:
         _out(f"[해제] 자동 대상에서 제외: {', '.join(changed)}")
@@ -199,7 +206,7 @@ def _status(names: list[str], all_: bool) -> int:
          f"(퇴근 스윕 = 기동 + {auto['work_hours']:g}h - 15분)")
     _out(f"  평시 주기    : {auto['min_interval_sec'] // 60}분 · 틱 {auto['tick_sec']}초")
     _out(f"  무인 삭제    : {auto['max_auto_deletes']}건 / "
-         f"{auto['max_auto_delete_mb']}MB 이하만 자동")
+         f"{auto['max_auto_delete_mb']}MB 이하만 자동 — 넘으면 창에서 묻고 나눠 지움")
 
     _out("")
     if st.last_tick:

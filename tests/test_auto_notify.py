@@ -63,6 +63,51 @@ def test_format_block_lists_items(statedir):
     assert "spri2026" in block
 
 
+def _auto_profile(statedir, name, *, auto=True, mode="sync"):
+    cfg.save_config(cfg.Profile(name=name, drive_id="d", local_root=str(statedir / name),
+                                sync_mode=mode, auto_sync=auto))
+
+
+def test_format_block_shows_only_folders_that_are_still_auto(statedir):
+    """자동에서 빠진 폴더에는 통지를 지울 '다음 성공 실행'이 오지 않는다 — 2026-11-19
+    WORK 를 끈 뒤 그 「충돌 대기」가 이후의 모든 synchere 화면 맨 위에 계속 떴다."""
+    _auto_profile(statedir, "on")
+    _auto_profile(statedir, "manual", auto=False)
+    _auto_profile(statedir, "pushy", mode="push")      # auto 여도 루프가 돌리지 않는다
+    for name in ("on", "manual", "pushy", "deleted"):
+        notify.add(name, "conflicts", "충돌 1건", ts="2026-11-19T06:59:00")
+
+    block = notify.format_block()
+
+    assert "자동 동기화 알림 1건" in block
+    assert "  on  " in block
+    for gone in ("manual", "pushy", "deleted"):
+        assert gone not in block
+    assert len(notify.load()) == 4          # 보여 주는 쪽은 읽기 전용 — 파일은 그대로
+
+
+def test_unreadable_config_hides_nothing(statedir):
+    """모르면 거르지 않는다 — 봐야 할 말을 숨기는 쪽이 더 나쁘다."""
+    cfg_file = cfg.config_path()
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text("[profile.a\n깨진 = ", encoding="utf-8")
+    notify.add("a", "held", "보류")
+    assert "자동 동기화 알림 1건" in notify.format_block()
+
+
+def test_auto_off_clears_that_folders_notices(statedir):
+    from dooray_sync.auto.cli import dispatch
+
+    _auto_profile(statedir, "a")
+    _auto_profile(statedir, "b")
+    notify.add("a", "conflicts", "충돌")
+    notify.add("b", "held", "보류")
+
+    assert dispatch("off", profiles={}, targets=[("a", {})], all_=False, extra=[]) == 0
+
+    assert [i["profile"] for i in notify.load()] == ["b"]
+
+
 def test_held_outcome_creates_notice_and_success_clears(statedir):
     """보류 → 통지 생성, 다음 성공 → 자동 소멸."""
     st = AutoState({})

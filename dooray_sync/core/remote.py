@@ -102,8 +102,8 @@ class RemoteView:
     cursor: Cursor = field(default_factory=Cursor)
     unsyncable: list[tuple[str, str]] = field(default_factory=list)
     collisions: list[str] = field(default_factory=list)
-    # 관측했지만 뷰에 넣지 않은 원격 항목 — (키, file_id, 버전, 사유: collision|excluded|shadowed).
-    # 동기화 판단에는 쓰지 않는다. 폴더째 휴지통에 가는 삭제를 사람이 동의할 때, 그 폴더 안에
+    # 관측했지만 뷰에 넣지 않은 원격 항목 — (키, file_id, 버전, 사유: collision|excluded|shadowed|
+    # unsyncable). 무엇을 동기화할지에는 쓰지 않는다 — 그 id 가 **살아 있다**는 증거로만 쓴다. 폴더째 휴지통에 가는 삭제를 사람이 동의할 때, 그 폴더 안에
     # 이 PC 가 모르는 것이 있었는지 알리고 동의를 거기에 묶으려고 남긴다(cli._delete_fingerprint).
     hidden: list[tuple[str, str, str, str]] = field(default_factory=list)
     truncated: bool = False
@@ -408,12 +408,14 @@ class RemoteCollector:
             if entry.is_dir:
                 bad_dirs.add(key)
             view.unsyncable.append((rel, "상위 폴더가 Windows에 저장 불가"))
+            view.hidden.append((key, entry.file_id, str(entry.version), "unsyncable"))
             return
         issue = name_issue(entry.server_name or rel.rpartition("/")[2])
         if issue:
             if entry.is_dir:
                 bad_dirs.add(key)
             view.unsyncable.append((rel, issue))
+            view.hidden.append((key, entry.file_id, str(entry.version), "unsyncable"))
             return
 
         # 같은 키를 델타에서 두 번 보면 나중 것이 최신이다(항목은 revision 오름차순).
@@ -435,6 +437,73 @@ class RemoteCollector:
         key = path_key(rel)
         view.deleted_keys.add(key)
         view.entries.pop(key, None)
+
+    def carry_deleted(self, view: RemoteView, file_ids: Iterable[str],
+                      base: dict) -> tuple[set[str], set[str]]:
+        """지난 실행이 **보고도 로컬에서 못 지운** 원격 삭제를 이번 델타 뷰에 되살린다.
+
+        changes 의 deleted 는 한 번만 온다. 삭제를 미루면서 커서를 전진시키면 다음 델타는
+        그 항목을 '변경 없음'으로 읽고, 그 파일은 로컬에 영영 남는다 — 미룬 것이 아니라
+        잊은 것이 된다(2026-12-30 재현: 무인 임계로 미룬 6건이 다음 실행부터 0건).
+        그래서 호출측이 file_id 를 적어 두었다가 여기로 다시 넘긴다.
+
+        미룬 동안 사람이 두레이 웹에서 **되살렸을 수 있다**(지우지 말라는 가장 자연스러운
+        답이 그것이다). 그래서 부모 폴더의 목록을 다시 보고, 살아 있으면 삭제로 치지 않는다.
+        개별 메타가 아니라 목록을 보는 이유: 휴지통에 든 파일의 메타가 어떻게 오는지는
+        실측한 적이 없고, 목록에 휴지통 항목이 안 나오는 것은 전체 순회가 이미 기대는 사실이다.
+        목록을 못 읽으면 지난 관측(삭제됨)은 유지하되 **이번에 지우지는 말라고** 알린다 —
+        확인하지 못한 것을 근거로 지우지 않는다(I1).
+
+        **id 만 견주지 않는다.** 되살리는 대신 같은 이름으로 다시 올리거나 폴더를 다시 만들면
+        id 가 새것이다. 옛 id 가 목록에 없다는 이유로 지우면 그 자리에 살아 있는 파일을
+        지우고, 커서는 이미 지나가 다시 받지도 않는다(2026-12-30 재검토에서 재현).
+
+        base 는 path_key → FileRecord. 전체 뷰는 부재가 곧 삭제라 할 일이 없다.
+        반환: (목록을 못 읽어 확인하지 못한 키, 되살아난 것이 확인된 file_id).
+        """
+        if view.is_complete:
+            return set(), set()
+        by_id = {rec.file_id: key for key, rec in base.items() if rec.file_id}
+        alive_now = set(view.by_file_id()) | {h[1] for h in view.hidden}
+        todo = [(by_id[f], f) for f in dict.fromkeys(file_ids)
+                if f in by_id and f not in alive_now and not view.observed(by_id[f])]
+        unverified: set[str] = set()
+        restored: set[str] = set()
+        listed: dict[str, dict[str, str] | None] = {}      # 폴더 id → {이름 키: 그 id}
+        live_id: dict[str, str] = {}                       # 살아 있음을 본 자리 → 지금 id
+
+        def _inside(key: str, tops: set[str]) -> bool:
+            parts = key.split("/")
+            return any("/".join(parts[:i]) in tops for i in range(1, len(parts)))
+
+        for key, fid in sorted(todo, key=lambda t: (t[0].count("/"), t[0])):
+            # 폴더가 되살아났다고 안의 것까지 되살아난 것은 아니다(먼저 따로 지운 파일은 휴지통에
+            # 남는다) — 그 폴더의 목록으로 하나씩 본다. 지워진 폴더 안의 것은 볼 목록이 없다.
+            if not _inside(key, view.deleted_keys):
+                parent_key = key.rpartition("/")[0]
+                now_here = view.entries.get(parent_key)
+                parent = now_here or base.get(parent_key)
+                pid = self.root_id if not parent_key else (
+                    live_id.get(parent_key) or (parent.file_id if parent else ""))
+                if pid and pid not in listed:
+                    try:
+                        listed[pid] = {path_key(to_nfc(c.name)): c.id for c in
+                                       self.drive.iter_children(self.drive_id, pid)
+                                       if c.sub_type != "trash"}
+                    except DoorayApiError as exc:
+                        self.log.info("되살아났는지 확인 실패(삭제된 것으로 유지) %s: %s", key, exc)
+                        listed[pid] = None
+                here = listed.get(pid) or {}
+                same_name = here.get(key.rpartition("/")[2])
+                if same_name or fid in here.values():
+                    self.log.info("원격에 살아 있어 삭제 대기에서 뺌: %s", key)
+                    live_id[key] = same_name or fid
+                    restored.add(fid)
+                    continue
+                if listed.get(pid) is None:
+                    unverified.add(key)
+            view.deleted_keys.add(key)
+        return unverified, restored
 
     def _probe_dirty(self, view: RemoteView, probe_file_ids: Iterable[str],
                      known: dict[str, str], seen: dict[str, str],

@@ -88,6 +88,6 @@ def check_profile(p: Profile) -> GateResult:
     # 7) 삭제 전파 — 켜져 있으면 무인 삭제 상한이 실제로 하중을 받는다.
     if p.propagate_deletes:
         r.notes.append("propagate_deletes=true — 무인 실행은 소량만 자동 삭제하고 "
-                       "임계를 넘으면 보류합니다")
+                       "임계를 넘으면 창에서 묻습니다")
 
     return r

@@ -174,10 +174,14 @@ def _set_mode(name: str, mode: str, note: str) -> bool:
         p.sync_mode = mode
         p.sync_note = note
         save_config(p)
-        return True
     except Exception as exc:  # noqa: BLE001 — 정합은 sync 본체를 죽이면 안 된다
         print(f"       (config 기록 실패 — {type(exc).__name__}: {exc})")
         return False
+    if mode != "sync":
+        # sync 가 아니면 자동 루프가 돌지 않는다 — 그 폴더의 통지를 지울 성공 실행이
+        # 다시 오지 않으므로 지금 지운다(dooray_sync/auto/notify.py docstring).
+        _clear_auto_notices(name)
+    return True
 
 
 def reconcile_markers(
@@ -459,6 +463,105 @@ def _explain_skip(name: str, info: dict) -> None:
     else:
         print(f"       수동 운용: dsync push -p {name} / dsync pull -p {name}")
     print(f"       전환: python tools\\set_sync_mode.py {name} sync")
+
+
+def _offer_subfolder(root: str | Path, targets: list[tuple[str, dict]],
+                     profiles: dict[str, dict], extra: list[str]) -> str | int | None:
+    """꺼진 프로파일 안의 하위 폴더에서 실행했으면, 이 폴더만 따로 등록할지 묻는다.
+
+    예전에는 바깥 프로파일의 [제외] 안내 — "재등록: <바깥 폴더>에 synchere.bat 복사
+    후 실행" — 만 찍고 끝났다. 하위 폴더만 동기화하려고 바깥을 끈 사람에게는
+    **정반대** 안내였고, 남은 길은 `dsync init` 을 직접 치는 것뿐이었다(2026-11-19,
+    WORK 를 끄고 spri 2026·2027 만 켜려던 사용자. AGENTS.md §화면이 명령을 시키면).
+
+    반환: None — 해당 없음이거나 거절(호출측은 예전 흐름대로 간다)
+          str  — 새로 등록한 프로파일 이름(호출측이 설정을 다시 읽어 이어서 동기화한다)
+          int  — 등록 실패 종료코드
+
+    묻는 조건 — 하나라도 어기면 묻지 않고 예전 흐름이다:
+      - 바깥 프로파일이 하나이고 sync_mode='off'. push/pull 은 아직 그 폴더를 만지고
+        있어서, 하위를 따로 등록하면 같은 파일을 두 프로파일이 만진다.
+      - 실행한 폴더가 바깥 루트 자신이 아니라 그 **아래**다.
+      - 실행한 폴더 아래에 다른 프로파일이 없다(새 등록이 그것을 품어 겹친다).
+      - 바깥에 drive_id 가 있다. 원격 경로는 추정이 아니라 바깥의 결합에서 유도한다
+        (형제 유도와 같은 근거) — 바깥 원격 경로 + 로컬 상대 경로.
+
+    지키는 것: 기본값 '아니오'(빈 입력·EOF·Ctrl+C·죽은 스트림), 묻기 직전에 쌓인 키는
+    버린다, --dry-run 은 계획만 보이고 묻지 않는다, --unattended 는 아예 끼지 않는다.
+    등록 자체는 파일을 바꾸지 않고(이어지는 동기화는 양쪽에 다 있는 파일을 덮어쓰지
+    않는다 — 기준선 없음은 보호), 되돌리기는 그 폴더의 synchere.bat 을 지우는 것이다.
+
+    바깥이 [synchere-off](마커가 돌아오면 자동 재등록)이면 **사람의 off 로 굳힌다** —
+    그대로 두면 바깥 폴더에 synchere.bat 이 되살아나는 순간 바깥이 다시 켜져 같은
+    파일을 두 프로파일이 동기화한다. 이 변경도 질문 화면에 적고 동의를 받는다.
+    """
+    if len(targets) != 1 or "--unattended" in extra:
+        return None
+    cname, cinfo = targets[0]
+    if cinfo.get("mode") != "off" or not cinfo.get("drive_id"):
+        return None
+    abs_root = os.path.abspath(str(root))
+    base, ckey = _norm(abs_root), _norm(cinfo["root"])
+    if base == ckey or not _under(base, ckey) or _under(base, _norm(REPO)):
+        return None
+    if any(n != cname and _under(_norm(i["root"]), base) for n, i in profiles.items()):
+        return None
+
+    rel = to_nfc(os.path.relpath(abs_root, cinfo["root"])).replace("\\", "/").strip("/")
+    cremote = str(cinfo.get("remote") or "").replace("\\", "/").strip("/")
+    remote = f"{cremote}/{rel}" if cremote else rel
+    pname = _new_profile_name(to_nfc(os.path.basename(abs_root)), profiles)
+    note = str(cinfo.get("note") or "")
+    tagged = note.startswith(AUTO_OFF_PREFIX)
+
+    # 바깥의 [제외] 안내("바깥에 synchere.bat 복사 후 실행")를 이 화면이 대신한다.
+    cinfo["_explained"] = True
+    if not cinfo.get("_reconcile_reported"):
+        # 자동 해제 노트는 원문을 찍지 않는다 — 그 안에 "재등록: 폴더에 synchere.bat
+        # 복사 후 실행"이 들어 있어, 이 화면이 없애려는 정반대 안내가 되살아난다.
+        why = f"{MARKER} 삭제로 자동 해제됨" if tagged else note
+        print(f"[제외] 프로파일 '{cname}' — 동기화가 꺼져 있습니다"
+              + (f" ({why})" if why else ""))
+    print(f"이 폴더는 '{cname}' 안의 하위 폴더입니다 — 이 폴더만 따로 동기화할 수 있습니다:")
+    print(f"  로컬  {abs_root}")
+    print(f"  원격  {remote}   (프로파일 '{pname}' — '{cname}'의 결합에서 유도)")
+    if tagged:
+        print(f"  '{cname}'은(는) 꺼진 채로 두고, 다시 켜지지 않게 영구 해제로 바꿉니다.")
+        print(f"  (지금은 '{cname}' 폴더에 {MARKER}가 돌아오면 자동으로 다시 켜집니다 — "
+              f"그러면 두 프로파일이 같은 파일을 동기화합니다)")
+    else:
+        print(f"  '{cname}'은(는) 꺼진 채로 둡니다.")
+    print("  등록하면 이어서 이 폴더를 동기화합니다. 양쪽에 다 있는 파일은 덮어쓰지 않습니다.")
+    if "--dry-run" in extra:
+        print("  (dry-run — 등록하지 않습니다. --dry-run 없이 실행하면 등록할지 묻습니다)")
+        return None
+    if not _ask_fresh("이 폴더만 따로 등록할까요? [y/N]: "):
+        print(f"등록하지 않았습니다. 다음에 이 폴더의 {MARKER} 을 실행하면 다시 묻습니다.")
+        return None
+
+    print()
+    if tagged:
+        today = datetime.date.today().isoformat()
+        # cp949 로 되읽히는 노트다(reconcile_markers 주석) — em dash 금지.
+        if not _set_mode(cname, "off",
+                         f"{today} 하위 폴더 {pname} 를 따로 등록 - 겹치지 않게 수동 off"):
+            print(f"'{cname}'을(를) 영구 해제로 바꾸지 못해 등록하지 않았습니다. "
+                  f"다시 실행하면 재시도됩니다.")
+            return 1
+        print(f"[{cname}] 영구 해제로 바꿨습니다(sync_mode=off).")
+    cmd = [sys.executable, "-P", "-m", "dooray_sync.cli.main", "init", "-p", pname,
+           "--drive-id", str(cinfo["drive_id"]), "--local-root", abs_root,
+           "--remote-path", remote, "--create-remote"]
+    if cinfo.get("base_url"):
+        cmd += ["--base-url", str(cinfo["base_url"])]
+    rc = subprocess.call(cmd, env=_child_env())
+    if rc != 0:
+        print(f"등록 실패(종료코드 {rc}) — 직접 확인이 필요합니다.")
+        # _register_and_sync 와 같은 규약 — 배치의 재시도 계약상 2만 보존, 나머지는 1.
+        return 2 if rc == 2 else 1
+    _ensure_local_marker(abs_root)
+    print()
+    return pname
 
 
 def _ensure_marker(name: str) -> None:
@@ -814,6 +917,9 @@ def bulk_delete_flow(name: str, *, run, ask, base=(), report_path: str = "") -> 
 
     own = not report_path
     out = report_path or _new_report_path()
+    # 자동 동기화 창의 보고 자리에는 앞 실행의 보고가 남아 있다. 자식이 보고를 못 남기고 죽으면
+    # (Ctrl+C) 그것을 읽어 '삭제를 포함해 동기화했습니다'라고 한다(2026-12-30 재현).
+    _unlink_quiet(out)
     try:
         rc = run(["sync", *base, "--allow-bulk-delete", "--expect-delete-fp", fp,
                   "--report-json", out])
@@ -838,6 +944,240 @@ def bulk_delete_flow(name: str, *, run, ask, base=(), report_path: str = "") -> 
         return BULK_DONE, rc
     print(f"  [{name}] 끝까지 가지 못했습니다(종료코드 {rc}) — 위 메시지를 보세요.")
     return BULK_FAILED, rc
+
+
+# --------------------------------------------------------------------------
+# 무인 임계를 넘은 삭제 — 목록을 보여 주고, 동의하면 조금씩 지운다
+# --------------------------------------------------------------------------
+# 대량 삭제 게이트(위)와 다른 관문이다. 저쪽은 그 폴더의 동기화를 통째로 멈추고, 이쪽
+# (--max-auto-deletes, 기본 5건·50MB)은 **삭제만** 떼어 두고 나머지는 동기화한다. 예전에는
+# "사람 실행에서 처리"라고만 찍어 같은 9건이 30분마다 밤새 반복됐다(2026-12-30 spri2026).
+BULK_STOPPED = "stopped"            # 나눠 지우다 사람이 멈췄다 — 지운 것까지는 지워졌다
+BULK_GREW = "grew"                  # 그 사이 늘어 대량 삭제 기준을 넘었다 — 거기서 멈춘다
+EXIT_LOCK = 3                       # dsync: 다른 동기화가 도는 중(cli.main.EXIT_LOCK)
+
+_SIDE = {"local": "로컬 휴지통", "remote": "원격 휴지통"}
+
+
+def _mb(n: int) -> str:
+    n = max(0, int(n or 0))
+    if n >= 104858:
+        return f"{n / 1048576:.1f}MB"
+    return f"{max(1, round(n / 1024))}KB" if n else "0KB"
+
+
+def plan_batches(items: list[dict], *, max_count: int, max_mb: int) -> list[list[dict]]:
+    """삭제 목록을 묶음으로. 한 묶음은 건수(하위 포함)와 용량이 상한 이하다.
+
+    혼자서 상한을 넘는 항목(폴더째 삭제, 큰 파일)은 쪼개지 않고 혼자 한 묶음이 된다 —
+    폴더를 파일로 풀어 지우면 휴지통에서 폴더째 되살릴 수 없게 된다."""
+    cap_n, cap_b = max(1, int(max_count)), max(1, int(max_mb)) * 1048576
+    out: list[list[dict]] = []
+    n = size = 0
+    for it in items:
+        k, b = max(1, int(it.get("n") or 1)), max(0, int(it.get("bytes") or 0))
+        if not out or n + k > cap_n or size + b > cap_b:
+            out.append([])
+            n = size = 0
+        out[-1].append(it)
+        n, size = n + k, size + b
+    return out
+
+
+def _items_total(items: list[dict]) -> int:
+    return sum(max(1, int(i.get("n") or 1)) for i in items)
+
+
+def _standing(todo: list[dict], now) -> tuple[list[dict], list[dict]]:
+    """아직 안 지운 확인 항목을 방금 실행의 계획(now)과 견준다 — (그대로인 것, 빠질 것).
+
+    폴더는 안에서 본 것이 늘지 않았을 때만 그대로다. 이것을 **묶음마다** 보는 이유: 뒤 묶음의
+    폴더에 새로 들어온 항목은 지금 실행이 보고 지나가며, 그 폴더 차례가 되면 커서가 이미
+    지나 다시 보이지 않는다(2026-12-30 검토: 둘째 묶음부터 못 본 것까지 함께 갔다)."""
+    if not isinstance(now, list):
+        return todo, []
+    cur = {i.get("id"): i for i in now}
+    keep, out = [], []
+    for it in todo:
+        c = cur.get(it.get("id"))
+        same = c is not None and set(c.get("hood") or ()) <= set(it.get("hood") or ())
+        (keep if same else out).append(it)
+    return keep, out
+
+
+def _in_folder(it: dict, folder: dict) -> bool:
+    return str(it.get("path")).startswith(str(folder.get("path")) + "/")
+
+
+def _why_left(it: dict, now) -> str:
+    """확인했지만 지우지 않은 까닭 — changed | merged | gone."""
+    now = now if isinstance(now, list) else []
+    if any(i.get("id") == it.get("id") for i in now):
+        return "changed"
+    # 폴더 안에 새 파일이 들어오면 폴더째 지우기가 풀리고 안의 것이 낱개로 올라온다.
+    if it.get("dir") and any(i.get("side") == it.get("side") and _in_folder(i, it) for i in now):
+        return "changed"
+    inside = [i for i in now if i.get("dir") and i.get("side") == it.get("side") and _in_folder(it, i)]
+    return "merged" if inside else "gone"
+
+
+_LEFT_TEXT = {
+    "failed": "지우지 못했습니다",
+    "changed": "그 사이 폴더 안이 바뀌어 지우지 않았습니다",
+    "merged": "폴더째 지우는 것으로 합쳐져 지우지 않았습니다",
+    "gone": "되살아났거나 지금은 확인할 수 없어 지우지 않았습니다",
+}
+
+
+def gradual_delete_flow(name: str, *, run, ask, max_count: int, max_mb: int, base=(),
+                        go_on=lambda left: True,
+                        report_path: str = "") -> tuple[str, int, dict, dict]:
+    """무인 임계로 미뤄 둔 삭제를 **사람이 본 목록대로, 조금씩** 지운다.
+
+    1) 미리보기 — `sync --dry-run`(임계 없이). 지울 항목을 한 건씩 보고서에서 읽는다
+       (deletes.items — 항목마다 신원 id 와, 폴더면 그 안에서 관측된 것들의 표식 hood).
+    2) 묻기 — 무엇을 몇 건, 몇 번에 나눠 지우는지 보이고 한 번 묻는다(기본값 '아니오').
+    3) 묶음마다 실행 — `sync --confirmed-deletes <그 묶음의 목록>`. 목록에 없는 삭제나 그 사이
+       바뀐 항목은 CLI 가 남겨 둔다. 묶음 사이마다 go_on(남은 건수)을 물어 멈출 수 있다.
+
+    --allow-bulk-delete 는 **붙이지 않는다**. 그 사이 삭제가 대량 삭제 기준을 넘게 불어났으면
+    CLI 가 통째로 멈추고(BULK_GREW), 그쪽 질문이 따로 열린다.
+    건수는 모두 **사람이 본 항목**으로 센다 — 실행이 센 수를 쓰면 폴더 안 건수가 달라질 때
+    "(10/9) 지웠습니다"가 나온다.
+    run/ask/base/report_path 는 bulk_delete_flow 와 같다.
+    반환: (결과, 종료코드, 마지막 보고, {"total", "done", "unseen"}). unseen 은 **사람이 못 본
+    것이 섞여 남겨 둔 것이 있다**는 뜻이다 — 부르는 쪽은 그 폴더의 다음 삭제를 건수와
+    관계없이 다시 물어야 한다. 남은 것이 임계 이하라고 다음 차례가 묻지 않고 지우면, 여기서
+    남겨 둔 까닭이 사라진다(2026-12-30 재검토에서 재현).
+    """
+    base = list(base)
+    info = {"total": 0, "done": 0, "unseen": False}
+    preview = _new_report_path()
+    try:
+        rc = run(["sync", *base, "--dry-run", "--report-json", preview])
+        rep = _read_json(preview)
+    finally:
+        _unlink_quiet(preview)
+    if str(rep.get("outcome") or "") == "aborted_bulk_delete":
+        print("  그 사이 지울 것이 늘어 대량 삭제 기준을 넘었습니다 — 아무것도 지우지 않았습니다.")
+        return BULK_GREW, rc, rep, info
+    deletes = rep.get("deletes") if isinstance(rep.get("deletes"), dict) else {}
+    items = deletes.get("items")
+    if rc != 0 or str(rep.get("outcome") or "") != "dry_run" or not isinstance(items, list):
+        print(f"  미리보기를 만들지 못했습니다(종료코드 {rc}) — 아무것도 지우지 않았습니다.")
+        return BULK_PREVIEW_FAILED, rc, rep, info
+    if not items and deletes.get("open"):
+        print("  지금은 원격이나 로컬을 확인하지 못한 항목이 있어 목록을 만들 수 없습니다 — "
+              "아무것도 지우지 않았습니다.")
+        return BULK_PREVIEW_FAILED, rc, rep, info
+    if not items:
+        print("  지금 계획에는 지울 것이 없습니다 — 아무것도 하지 않았습니다.")
+        return BULK_NOTHING, rc, rep, info
+
+    batches = plan_batches(items, max_count=max_count, max_mb=max_mb)
+    total = info["total"] = _items_total(items)
+    print()
+    print(f"  지울 항목 {total}건" + (f" — {len(batches)}번에 나눠 지웁니다" if len(batches) > 1 else ""))
+    for k, batch in enumerate(batches, 1):
+        if len(batches) > 1:
+            print(f"   {k}번째 묶음 ({_items_total(batch)}건)")
+        for it in batch:
+            tail = f"폴더째 {it.get('n')}건, " if it.get("dir") else ""
+            print(f"     - [{_SIDE.get(it.get('side'), '휴지통')}] {it.get('path')}  "
+                  f"({tail}{_mb(it.get('bytes'))})")
+    extra = sum(int(i.get("extra") or 0) for i in items)
+    if extra:
+        print(f"  지울 원격 폴더 안에는 이 PC 에 없는 항목도 {extra}건 보입니다 — 폴더와 함께 "
+              "Dooray 휴지통으로 갑니다.")
+    print("  로컬은 휴지통으로, 원격은 Dooray 휴지통으로 보냅니다. 업로드·받기 같은 다른 변경도 "
+          "평소대로 함께 동기화합니다.")
+    if not ask(f"  이 {total}건을 지울까요? [y/N]: "):
+        print("  아무것도 지우지 않았습니다.")
+        return BULK_DECLINED, 0, rep, info
+
+    todo, left_why, reasons = list(items), {}, []
+    k, stopped, now = 0, False, None
+    while todo:
+        k += 1
+        batch = plan_batches(todo, max_count=max_count, max_mb=max_mb)[0]
+        rc, rep = _run_batch(run, base, batch, report_path)
+        outcome = str(rep.get("outcome") or "")
+        if outcome not in _GATE_PASSED:
+            if outcome == "aborted_bulk_delete":
+                print("  그 사이 지울 것이 늘어 대량 삭제 기준을 넘었습니다 — 여기서 멈춥니다.")
+            elif rc == EXIT_LOCK:
+                print(f"  [{name}] 다른 동기화가 도는 중이라 {k}번째 묶음을 시작하지 못했습니다.")
+            else:
+                # 보고 없이 죽은 실행이 몇 건까지 지웠는지는 모른다 — 모른다고 말한다.
+                print(f"  [{name}] {k}번째 묶음을 끝까지 하지 못했습니다(종료코드 {rc}) — 그 묶음의 "
+                      "일부는 이미 지워졌을 수 있습니다.")
+            print(f"  앞 묶음까지 지운 것 {info['done']}건 / {total}건.")
+            return (BULK_GREW if outcome == "aborted_bulk_delete" else BULK_FAILED), rc, rep, info
+        got = rep.get("deletes") if isinstance(rep.get("deletes"), dict) else {}
+        ok, bad, now = set(got.get("done_ids") or ()), set(got.get("failed_ids") or ()), got.get("items")
+        info["done"] += _items_total([i for i in batch if i.get("id") in ok])
+        todo, dropped = _standing(todo[len(batch):], now)
+        said = got.get("failed_why") if isinstance(got.get("failed_why"), dict) else {}
+        for it in batch + dropped:
+            if it.get("id") not in ok:
+                why = "failed" if it.get("id") in bad else _why_left(it, now)
+                left_why[why] = left_why.get(why, 0) + _items_total([it])
+                info["unseen"] |= why in ("changed", "merged")
+                if why == "failed" and said.get(it.get("id")):
+                    reasons.append(f"{it.get('path')} — {said[it.get('id')]}")
+        left = _items_total(todo) if todo else 0
+        print()
+        print(f"  ({info['done']}/{total}) 지웠습니다" + (f" — 남은 {left}건" if left else ""))
+        if left and not go_on(left):
+            stopped = True
+            break
+    if stopped:
+        print(f"  여기서 멈췄습니다 — 지운 것 {info['done']}건, 지우지 않은 것 "
+              f"{total - info['done']}건은 그대로 있습니다.")
+    for why, n in left_why.items():
+        print(f"  - {n}건: {_LEFT_TEXT[why]}.")
+        if why == "failed":
+            for line in reasons[:5]:
+                print(f"      {line.splitlines()[0][:200]}")
+            if len(reasons) > 5:
+                print(f"      … 외 {len(reasons) - 5}개")
+    known = {i.get("id") for i in items}
+    fresh = [i for i in (now if isinstance(now, list) else []) if i.get("id") not in known
+             and not any(_in_folder(o, i) or (o.get("dir") and _in_folder(i, o)) for o in items)]
+    if fresh:
+        info["unseen"] = True
+        print(f"  - 목록에 없던 새 삭제 {_items_total(fresh)}건은 지우지 않았습니다.")
+    if stopped:
+        return BULK_STOPPED, rc, rep, info
+    if info["done"] == total:
+        print(f"  [{name}] {total}건을 모두 휴지통으로 보냈습니다.")
+    return BULK_DONE, rc, rep, info
+
+
+def _run_batch(run, base: list[str], batch: list[dict], report_path: str) -> tuple[int, dict]:
+    """묶음 하나 — 확인한 항목의 목록을 임시 파일로 건네고 실행한다."""
+    import json
+
+    listing = _new_report_path()
+    out = report_path or _new_report_path()
+    try:
+        with open(ext_path(listing), "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"items": [{"id": i.get("id"), "hood": i.get("hood") or []}
+                                 for i in batch]}, f, ensure_ascii=False)
+        _unlink_quiet(out)      # 자식이 보고를 못 남기고 죽으면 앞 묶음의 보고를 다시 읽지 않게
+        rc = run(["sync", *base, "--confirmed-deletes", listing, "--report-json", out])
+        return rc, _read_json(out)
+    finally:
+        _unlink_quiet(listing)
+        if not report_path:
+            _unlink_quiet(out)
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.unlink(ext_path(path))
+    except OSError:
+        pass
 
 
 def _ask_fresh(question: str) -> bool:
@@ -1314,11 +1654,31 @@ def main(argv: list[str]) -> int:
     # 마커를 되살린(태그 off) 대상은 sync로 복귀해 아래 runnable에 잡힌다.
     _changed, marker_failed = reconcile_markers(dict(targets), dry_run="--dry-run" in extra)
 
+    # 꺼진 프로파일 안의 하위 폴더에서 실행했으면 이 폴더만 따로 등록할지 묻는다.
+    # 정합 기록이 실패했으면 묻지 않는다 — 화면은 '꺼짐'이어도 config 는 아직 sync 라,
+    # 여기서 하위를 등록하면 같은 파일을 두 프로파일이 동기화하게 된다.
+    if not marker_failed:
+        reg = _offer_subfolder(root, targets, profiles, extra)
+        if isinstance(reg, int):
+            return reg
+        if reg:
+            # 등록이 끝났으면 처음부터 그 폴더에서 실행한 것처럼 이어 간다 — 같은 창에서
+            # 동기화·기준선 대조·자동 동기화 질문까지 받는다(두 번 누르게 하지 않는다).
+            profiles = _load_profiles()
+            targets = resolve_targets(root, profiles)
+            if [n for n, _ in targets] != [reg]:
+                print(f"등록은 끝났지만 설정에서 '{reg}'을(를) 찾지 못했습니다 — "
+                      f"이 {MARKER} 을 다시 실행하세요.")
+                return 1
+
     runnable = [(n, i) for n, i in targets if i["mode"] == "sync"]
     for name, info in targets:
         # 정합이 방금 보고한 프로파일은 다시 설명하지 않는다 — dry-run에서
         # '해제 예정' 직후 과거형 '해제됨'이 찍히는 자기모순 방지(적대 검증 지적).
-        if info["mode"] != "sync" and not info.get("_reconcile_reported"):
+        # 하위 폴더 등록 질문이 대신 설명한 바깥 프로파일도 다시 설명하지 않는다 —
+        # [제외]의 "바깥에 synchere.bat 복사" 안내는 그 질문과 정반대다.
+        if (info["mode"] != "sync" and not info.get("_reconcile_reported")
+                and not info.get("_explained")):
             _explain_skip(name, info)
 
     if not runnable:

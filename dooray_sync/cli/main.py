@@ -59,11 +59,13 @@ from ..config import (
     state_dir,
 )
 from ..core.differ import (
-    KIND_CONFLICT, KIND_REMOTE_TRASH, DiffStats, conflict_copy_name, diff,
+    KIND_CONFLICT, KIND_LOCAL_TRASH, KIND_REMOTE_TRASH, DiffStats, conflict_copy_name, diff,
 )
 from ..core.executor import SyncExecutor
 from ..core.journal import SyncJournal, recover
-from ..core.planner import ACTION_LABEL, TRASH_KINDS, BulkDeleteAbort
+from ..core.planner import (
+    ACTION_LABEL, TRASH_KINDS, BulkDeleteAbort, effective_delete_count,
+)
 from ..core.planner import plan as build_plan
 from ..core.remote import (
     DEFAULT_PROBE_BUDGET,
@@ -78,6 +80,7 @@ from ..logging_setup import current_log_path, setup_logging
 from ..store.db import (
     META_LAST_FULL_SCAN,
     META_REMOTE_ROOT_ID,
+    META_UNDONE_LOCAL_TRASH,
     FileRecord,
     Store,
     now_iso,
@@ -740,6 +743,7 @@ def init(
 
             with Store(db_path(p.name)) as store:
                 _section("원격 상태 수집 (파일은 받지 않습니다)")
+                old_root = store.get_meta(META_REMOTE_ROOT_ID) or ""
                 total, n_dirs, n_unsync, collisions = _init_files_table(
                     store, drive, p.drive_id, log, p.remote_path,
                     create_remote=create_remote,
@@ -758,6 +762,11 @@ def init(
                 before = store.get_cursor()
                 tip = drive.advance_to_tip(p.drive_id, before)
                 store.set_cursor(tip)
+                if old_root != (store.get_meta(META_REMOTE_ROOT_ID) or ""):
+                    # 다른 원격 폴더로 바뀌었다 — 옛 폴더에서 본 삭제는 여기서 뜻이 없다.
+                    # 같은 폴더면 남긴다: init 은 살아 있는 것만 다시 적으므로, 비우면 기다리던
+                    # 삭제를 잊는다(커서도 끝으로 간다).
+                    store.set_meta(META_UNDONE_LOCAL_TRASH, "")
                 store.set_meta(META_LAST_FULL_SCAN, now_iso())
                 _kv([("커서", f"revision={tip.revision} file_id={tip.file_id or '-'}")])
 
@@ -2140,7 +2149,9 @@ def _print_sync_plan(pl, stats: DiffStats, view) -> None:
     _list_reasons("보고", pl.reports)
     _list_reasons("보호", pl.protected)
     _list_reasons("unsyncable", pl.unsyncable)
-    _list_reasons("미룸", pl.deferred)
+    # 나눠 지우는 실행은 묶음마다 이 화면을 다시 찍는다 — 다음 차례인 것까지 매번 늘어놓으면
+    # 이번에 지우는 것이 묻힌다. 건수는 위 표에 그대로 있다.
+    _list_reasons("미룸", [r for r in pl.deferred if r[1] != _NOT_THIS_BATCH])
 
 
 # 로컬에서 사라진 항목의 원격 확인(전파 꺼짐/보류 시) 상한과 재확인 유예.
@@ -2232,11 +2243,23 @@ def _delete_fingerprint(pl, *, view=None, local=None, base=None) -> tuple[str, i
 
     반환: (지문 16자, 지울 원격 폴더 안의 기준선 밖 관측 항목 수).
     """
-    import hashlib
-
     trash = [a for a in pl.actions if a.kind in TRASH_KINDS]
     items = sorted(f"{a.kind}\t{a.key}" for a in trash)
     items.append(f"#count={pl.delete_count}")
+    hood, extra = _delete_hood(pl, trash, view=view, local=local, base=base)
+    items.extend(sorted(hood))
+    return _sha16("\n".join(items)), extra
+
+
+def _sha16(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _delete_hood(pl, trash, *, view=None, local=None, base=None) -> tuple[set[str], int]:
+    """`trash` 중 폴더들의 **안**에서 관측된 모든 것(줄 집합)과, 그중 지울 원격 폴더 안에
+    있지만 기준선에 없는 항목 수. 왜 보는지는 _delete_fingerprint 참조."""
+    hood: set[str] = set()
     dir_prefixes = tuple(a.key + "/" for a in trash if a.is_dir)
     remote_prefixes = tuple(a.key + "/" for a in trash if a.is_dir and a.kind == KIND_REMOTE_TRASH)
     extra = 0
@@ -2244,7 +2267,6 @@ def _delete_fingerprint(pl, *, view=None, local=None, base=None) -> tuple[str, i
         def under(key: str, prefixes: tuple = dir_prefixes) -> bool:
             return bool(key) and key.startswith(prefixes)
 
-        hood: set[str] = set()
         for a in pl.actions:
             if a.kind in TRASH_KINDS:
                 continue
@@ -2270,23 +2292,220 @@ def _delete_fingerprint(pl, *, view=None, local=None, base=None) -> tuple[str, i
             for k, fid, ver, why in getattr(view, "hidden", []):
                 if under(k):
                     tag = f"H\t{k}\t{fid}\t{ver}\t{why}"
-                    if tag not in hood and remote_prefixes and k.startswith(remote_prefixes):
+                    # 담을 수 없는 이름은 위의 "U" 에서 이미 셌다.
+                    if why != "unsyncable" and tag not in hood and remote_prefixes and k.startswith(remote_prefixes):
                         extra += 1
                     hood.add(tag)
         if local is not None:
             for k, le in local.items():
                 if under(k):
                     hood.add(f"L\t{k}\t{le.size}\t{le.mtime_ns}")
-        items.extend(sorted(hood))
-    return hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()[:16], extra
+    return hood, extra
+
+
+# --------------------------------------------------------------------------
+# 나눠 지우기 — 사람이 본 항목만, 부르는 쪽이 고른 묶음만 (--confirmed-deletes)
+# --------------------------------------------------------------------------
+# 무인 임계(--max-auto-deletes/-mb)를 넘은 삭제는 자동 동기화 창이 목록을 보여 주고 묻는다.
+# '예'면 몇 건씩 나눠 이 실행을 여러 번 부른다(tools/sync_here.py 의 gradual_delete_flow).
+# 전체 지문 하나(--expect-delete-fp)로는 그렇게 못 한다 — 첫 묶음을 지운 순간 남은 계획이
+# 달라져 지문이 어긋난다. 그래서 동의를 **항목마다** 묶는다: 그 사이 바뀐 항목만 빠지고
+# 나머지는 진행하며, 목록에 없던 새 삭제는 언제나 남겨 둔다(다시 보여 주고 묻는다).
+_NOT_THIS_BATCH = "이번 묶음이 아님 - 지우지 않고 남겨 둠"
+_UNSEEN_INSIDE = "폴더 안에 아직 확인하지 못한 원격 파일이 있음 - 확인될 때까지 지우지 않음"
+_UNVERIFIED_GONE = "원격에서 되살아났는지 확인하지 못함(폴더 목록 조회 실패) - 다음 실행에서 다시 봄"
+
+
+def _delete_items(pl, *, view, local, base: dict) -> list[tuple[object, dict]]:
+    """계획의 삭제를 한 건씩 — [(동작, 설명)]. 계획을 고치기 **전에** 부른다(미리보기와
+    실행이 같은 단계에서 재야 같은 신원이 나온다).
+
+    설명의 id 는 '무엇을 지우나'의 신원이다: 종류·경로·원격 id·기준선 내용. 같은 이름의
+    다른 파일로 바뀌면 달라진다. hood 는 폴더 안에서 관측된 것들이다 — 실행 때의 hood 가
+    미리보기 때의 것에 **들어 있으면** 통과다. 같은지가 아니라 포함인지를 보는 이유: 앞
+    묶음의 실행이 커서를 전진시키면 이미 본 변경은 다시 안 보인다(줄어드는 것은 정상).
+    늘어난 것이 있으면 그것은 사람이 못 본 것이다.
+    """
+    keys = tuple(base.keys())
+    out: list[tuple[object, dict]] = []
+    for a in pl.actions:
+        if a.kind not in TRASH_KINDS:
+            continue
+        rec = base.get(a.key)
+        ident = [a.kind, a.key, str(getattr(rec, "file_id", "") or ""),
+                 str(getattr(rec, "local_md5", "") or ""),
+                 str(getattr(rec, "remote_version", "") or "")]
+        hood, extra = (_delete_hood(pl, [a], view=view, local=local, base=base)
+                       if a.is_dir else (set(), 0))
+        out.append((a, {
+            "id": _sha16("\t".join(ident)),
+            "path": a.rel_path,
+            "side": "local" if a.kind == KIND_LOCAL_TRASH else "remote",
+            "dir": bool(a.is_dir),
+            "n": effective_delete_count([a], keys),
+            "bytes": _delete_bytes(a, base),
+            "extra": extra,
+            "hood": sorted(_sha16(h) for h in hood),
+        }))
+    return out
+
+
+def _read_confirmed(path: str) -> dict[str, frozenset[str]]:
+    """확인된 삭제 목록 파일 → {id: 허용된 hood}. 못 읽으면 예외 — 부르는 쪽이 아무것도
+    하지 않고 멈춘다(빈 목록으로 읽으면 '동의했는데 조용히 안 지움'이 된다)."""
+    with open(ext_path(path), encoding="utf-8") as f:
+        data = json.load(f)
+    return {str(i["id"]): frozenset(str(h) for h in i.get("hood") or ())
+            for i in data["items"]}
+
+
+def _defer_deletes(pl, drop: list, reason: str, base_keys) -> None:
+    """삭제 동작 `drop` 만 계획에서 떼어 미룸으로 옮기고, 삭제 관련 수를 다시 센다."""
+    gone = {id(a) for a in drop}
+    for a in drop:
+        pl.deferred.append((a.rel_path, reason))
+    pl.actions = [a for a in pl.actions if id(a) not in gone]
+    left = [a for a in pl.actions if a.kind in TRASH_KINDS]
+    for k in TRASH_KINDS:
+        n = sum(1 for a in left if a.kind == k)
+        if n:
+            pl.counts[k] = n
+        else:
+            pl.counts.pop(k, None)
+    pl.delete_actions = len(left)
+    pl.delete_count = effective_delete_count(left, base_keys)
+
+
+def _trash_over_unseen(pl, view, base: dict) -> list:
+    """원격 휴지통으로 보낼 폴더 가운데, **이 PC 가 아직 맞춰 보지 못한** 원격 파일이 든 것.
+
+    폴더 삭제는 하위를 통째로 가져간다. 받기가 실패했거나 충돌로 미룬 파일은 원격에 이 PC 가
+    본 적 없는 내용이 있는데, 하필 그 실행의 메타 조회까지 실패하면 그 파일은 '확인 못 함'으로만
+    남고 폴더는 그대로 지워졌다(2026-12-30 무작위 비교에서 재현). 조회되면 받기·충돌로 판정돼
+    planner 가 폴더 삭제를 스스로 미룬다."""
+    unseen = [k for k, rec in base.items()
+              if rec.file_id and not rec.is_dir and not view.observed(k)
+              and rec.sync_status not in ("synced", "unsyncable", "ignored")]
+    return [a for a in pl.actions if a.kind == KIND_REMOTE_TRASH and a.is_dir
+            and any(k.startswith(a.key + "/") for k in unseen)] if unseen else []
+
+
+def _keep_confirmed(pl, items: list[tuple[object, dict]],
+                    confirmed: dict[str, frozenset[str]], base: dict) -> int:
+    """확인된 삭제만 계획에 남긴다. 반환: 남겨 둔(이번에 지우지 않는) 항목 수."""
+    before = pl.delete_count
+    drop = [a for a, it in items
+            if it["id"] not in confirmed or not set(it["hood"]) <= confirmed[it["id"]]]
+    if drop:
+        _defer_deletes(pl, drop, _NOT_THIS_BATCH, tuple(base.keys()))
+    return before - pl.delete_count
+
+
+def _seen_deleted_ids(view, base: dict, *, do_delete: bool, previous: list[str],
+                      restored: set[str]) -> list[str]:
+    """이번까지 '원격에서 지워졌다'고 본 항목의 file_id — **실행 전에** 부른다.
+
+    이번에 무엇으로 판정했는지는 보지 않는다. 판정이 LOCAL_TRASH 인 것만 적으면 그 순간
+    파일을 못 읽었거나(백신·잠금) 상위 폴더가 함께 개명된 것이 빠지고, 원격의 deleted 는
+    이미 지나갔으므로 그대로 잊는다(2026-12-30 검토에서 재현). 빼는 근거는 둘뿐이다 —
+    살아 있는 것을 봤거나(id 로든, **그 자리에서든**), 실행이 끝나 레코드가 없어졌거나
+    (_still_recorded). 자리를 함께 보는 이유: 같은 이름으로 다시 올린 파일은 id 가 새것이라
+    id 만 보면 옛 삭제가 남고, 다음 실행이 살아 있는 파일을 지운다(재검토에서 재현).
+    """
+    alive = set(view.by_file_id()) | {h[1] for h in view.hidden} | restored
+    occupied = {str(rec.file_id) for key, rec in base.items()
+                if rec.file_id and (key in view.entries or key in view.moved_out_keys)}
+    ids = [f for f in previous if f not in alive and f not in occupied]
+    if do_delete:
+        for key, rec in base.items():
+            gone = (key in view.deleted_keys
+                    or (view.is_complete and key not in view.entries
+                        and key not in view.moved_out_keys
+                        and rec.sync_status not in ("unsyncable", "ignored")))
+            if gone and rec.file_id and rec.file_id not in alive:
+                ids.append(str(rec.file_id))
+    return list(dict.fromkeys(ids))
+
+
+def _follow_new_ids(store: Store, view, local, base: dict) -> int:
+    """같은 자리에 다시 만들어진 원격 항목의 새 id 를 레코드에 옮긴다. 옮긴 건수를 돌려준다.
+
+    내용이 같은 파일과 폴더는 할 일이 없는 것으로 판정돼 레코드에 옛 id(휴지통에 든 것)가
+    남는다. 그러면 그 폴더 안의 것을 확인할 때 옛 폴더의 목록을 보고, 받기가 한 번 실패한
+    파일은 다시 확인할 id 가 없어 영영 오지 않는다. 옛 id 가 다른 자리에 살아 있거나(이름을
+    서로 바꿈) 새 id 가 이미 다른 레코드의 것이면(지운 이름으로 다른 항목이 개명돼 옴) 이동
+    판정의 몫이다 — 한 id 를 두 레코드가 가지면 빈 로컬 폴더를 지운 것이 살아 있는 원격
+    폴더를 휴지통에 보낸다. 로컬에 없는 것은 원격 삭제의 대상이 될 수 있어 — 사람이 지운
+    것은 옛것이다 — 역시 건드리지 않는다.
+
+    **id 를 옮기는 것은 '그 내용을 안다'는 뜻이 아니다.** executor 는 id 가 다르면 덮지 않고
+    넘기는데, id 만 옮기면 그 가드가 풀려 한 번도 본 적 없는 동료의 파일을 덮는다(세 번째
+    검토에서 재현: 무인 충돌 보류 → 다음 틱). 그래서 md5 로 같음이 확인된 파일만 아는 것으로
+    적고, 아니면 '아직 대조하지 않은 버전'(0)으로 적는다 — 다음 실행이 반드시 다시 확인하고,
+    그때까지는 버전 가드가 막는다. 버전·크기만 같은 것은 같은 내용이 아니다."""
+    alive = set(view.by_file_id()) | {h[1] for h in view.hidden}
+    taken = {str(rec.file_id) for rec in base.values() if rec.file_id}
+    n = 0
+    with store.transaction():
+        for key, r in view.entries.items():
+            rec = base.get(key)
+            if rec is None or key not in local or not (rec.file_id and r.file_id) \
+                    or rec.file_id == r.file_id or bool(rec.is_dir) != bool(r.is_dir) \
+                    or rec.file_id in alive or r.file_id in taken \
+                    or rec.sync_status in ("ignored", "unsyncable"):
+                continue
+            rec.file_id, rec.parent_id = r.file_id, r.parent_id or rec.parent_id
+            if not r.is_dir:
+                if r.md5 and rec.remote_md5 and r.md5.lower() == rec.remote_md5.lower():
+                    rec.remote_version = r.version
+                else:
+                    rec.remote_version, rec.sync_status = 0, "pending_download"
+            store.upsert_file(rec)
+            n += 1
+    return n
+
+
+def _still_recorded(store: Store, file_ids: list[str]) -> list[str]:
+    """실행이 끝난 뒤에도 레코드가 남은 것 = 아직 로컬에서 못 지운 것. 경로가 아니라 id 로
+    찾는다 — 같은 실행에서 상위 폴더가 개명되면 경로는 이미 바뀌어 있다."""
+    return [f for f in file_ids if store.get_by_file_id(f) is not None]
+
+
+def _open_deletes(store: Store, root: Path, local_gone: list[str], undone: list[str]) -> int:
+    """아직 끝나지 않은 삭제 — 한쪽에서 사라졌는데 기록이 남아 있는 항목 수.
+
+    미룬 것뿐 아니라 이번에 **판정하지 못한 것**(원격 메타 조회 실패, 로컬 스캔 실패, 상위
+    폴더 이동)도 든다. 자동 동기화 창은 '아니오'라는 답을 이것이 0일 때만 거둔다 —
+    '미룬 것 0건'으로 거두면, 조회가 한 번 실패한 실행 하나가 거절을 지우고 다음 차례가
+    거절한 것을 묻지 않고 지운다(2026-12-30 검토에서 재현).
+
+    기준선(해시)이 없는 파일은 빼고 센다. 그런 것은 늘 '보호'로 판정돼 이 도구가 지울 수
+    없으므로, 세면 하나만 있어도 답이 영영 안 걷힌다."""
+    n = sum(1 for rec in map(store.get_by_file_id, undone)
+            if rec is not None and (rec.is_dir or rec.local_md5))
+    for fid in local_gone:
+        rec = store.get_by_file_id(fid)
+        if rec is not None and not os.path.lexists(ext_path(local_path(root, rec.rel_path))):
+            n += 1
+    return n
+
+
+def _load_undone(store: Store) -> list[str]:
+    """지난 실행이 적어 둔 목록. 깨졌으면 빈 목록 — 삭제를 못 전파할 뿐 아무것도 안 지운다."""
+    try:
+        data = json.loads(store.get_meta(META_UNDONE_LOCAL_TRASH) or "[]")
+    except ValueError:
+        return []
+    return [str(x) for x in data] if isinstance(data, list) else []
 
 
 def _apply_delete_grade(pl, base: dict, *, max_deletes: int, max_mb: int,
                         base_count: int) -> tuple[int, str]:
     """무인 삭제 등급화(설계 I-A1'). 임계 초과면 **삭제 동작만** 계획에서 떼어
     deferred로 옮긴다 — 업로드/다운로드는 그대로 진행한다. 삭제는 되돌리기
-    어렵고(휴지통이라도 사람이 모르는 새 비워지면 같다) 사람이 더블클릭할 때
-    확인하는 편이 싸다. 기존 대량 삭제 게이트(bulk_delete_abort_*)는 바깥
+    어렵고(휴지통이라도 사람이 모르는 새 비워지면 같다) 사람에게 한 번 묻는 편이 싸다.
+    묻는 것은 자동 동기화 창이다 — 목록을 보여 주고 '예'면 이 임계 이하로 나눠
+    --confirmed-deletes 로 지운다(2026-12-30 사용자 요구). 기존 대량 삭제 게이트(bulk_delete_abort_*)는 바깥
     그물로 그대로 둔다(이중 방어 — 이 함수는 그 안쪽에서만 동작한다).
 
     허용 조건(전부 만족): 건수 <= max_deletes AND 용량 <= max_mb AND
@@ -2311,14 +2530,8 @@ def _apply_delete_grade(pl, base: dict, *, max_deletes: int, max_mb: int,
     if not over:
         return 0, ""
     deferred = pl.delete_count
-    reason = "무인 삭제 임계 초과(" + ", ".join(over) + ") - 사람 실행에서 처리"
-    for a in dels:
-        pl.deferred.append((a.rel_path, reason))
-    pl.actions = [a for a in pl.actions if a.kind not in TRASH_KINDS]
-    for k in TRASH_KINDS:
-        pl.counts.pop(k, None)
-    pl.delete_count = 0
-    pl.delete_actions = 0
+    reason = "무인 삭제 임계 초과(" + ", ".join(over) + ") - 사람 확인 대기"
+    _defer_deletes(pl, dels, reason, tuple(base.keys()))
     return deferred, reason
 
 
@@ -2437,6 +2650,10 @@ def sync(
         "", "--expect-delete-fp",
         help="사람이 미리보기에서 확인한 삭제 계획의 지문(보고서 deletes.fp). 지금 계획의 "
              "삭제가 그것과 다르면 아무것도 하지 않고 중단 — 본 계획만 실행한다"),
+    confirmed_deletes: str = typer.Option(
+        "", "--confirmed-deletes",
+        help="사람이 확인한 삭제 목록(JSON)의 경로. 거기 적힌 항목만 지우고 나머지 삭제는 "
+             "남겨 둔다 — 자동 동기화 창이 몇 건씩 나눠 지울 때 쓴다"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="상세 로그"),
 ) -> None:
     """양방향 동기화 1회. 충돌은 양쪽을 모두 보존하고, 삭제는 어떤 충돌에서도 이기지 않습니다."""
@@ -2482,6 +2699,9 @@ def sync(
         global _ACTIVE_REPORT, _ACTIVE_REPORT_PATH
         _ACTIVE_REPORT = run_report
         _ACTIVE_REPORT_PATH = report_json if isinstance(report_json, str) else ""
+        # 확인 목록을 못 읽으면 여기서 멈춘다(아직 아무것도 하지 않았다).
+        confirmed = (_read_confirmed(confirmed_deletes)
+                     if isinstance(confirmed_deletes, str) and confirmed_deletes else None)
 
         with _instance_lock(p.name):
             # 실제 모드는 DB(커서·백로그)를 열어 봐야 정해진다(_decide_full_pass).
@@ -2561,10 +2781,16 @@ def sync(
                     cursor = store.get_cursor()
                     # dirty 목록은 전환 판정과 델타 수집이 **같은 값**을 봐야 한다.
                     # 따로 조회하면 그 사이에 상태가 바뀌어 판정과 실제가 어긋난다.
-                    dirty = store.dirty_file_ids(p.drive_id)
+                    # 지난 실행이 보고도 못 지운 원격 삭제(아래 carry_deleted). 이것들은 개별
+                    # 메타로 확인하지 않는다 — 휴지통에 든 파일의 메타가 '살아 있음'이나 '범위
+                    # 밖'으로 읽히면 그 삭제를 다시 잊는다.
+                    undone = _load_undone(store)
+                    skip = set(undone)
+                    dirty = [f for f in store.dirty_file_ids(p.drive_id) if f not in skip]
                     # 로컬에서 사라진 항목의 원격 메타 지목 확인 — 규칙·상한·회전은
                     # _gone_probe_ids docstring 참조(전파 여부로 전량/유예가 갈린다).
-                    gone_ids = _gone_probe_ids(base, entries, do_delete=do_delete)
+                    gone_ids = [f for f in _gone_probe_ids(base, entries, do_delete=do_delete)
+                                if f not in skip]
                     use_full, why_full = _decide_full_pass(
                         forced=full,
                         cursor_revision=cursor.revision,
@@ -2597,6 +2823,14 @@ def sync(
                             on_item=lambda _rel: progress.tick(),
                         )
                         next_cursor = view.cursor
+                    unverified, restored = collector.carry_deleted(view, undone, base)
+                    seen_deleted = _seen_deleted_ids(view, base, do_delete=do_delete,
+                                                     previous=undone, restored=restored)
+                    # 로컬에서 사라진 것(받은 적이 있는 것만 — init 만 하고 아직 안 받은 것은
+                    # 삭제가 아니다). 실행 뒤 _open_deletes 가 남은 것을 센다.
+                    local_gone = [r.file_id for k, r in base.items()
+                                  if r.file_id and k not in entries and (r.is_dir or r.local_md5)
+                                  and r.sync_status not in ("unsyncable", "ignored")]
                     progress.done()
                     _kv([
                         ("관측 항목", f"{len(view.entries)}건"),
@@ -2655,9 +2889,14 @@ def sync(
 
                     # 4) 계획 + 안전 게이트
                     trash_why = trash_unavailable_reason()
+                    # 무인 삭제 0건(사람이 '아니오'라고 한 폴더)이면 아래에서 삭제를 모두 떼어
+                    # 둔다. 그런데도 대량 삭제 게이트로 멈추면, 거절한 것이 쌓여 기준에 닿는
+                    # 순간 지울 것도 없이 업로드·받기까지 멈춘다(재검토에서 재현).
+                    no_deletes = (unattended and confirmed is None
+                                  and _opt_int(max_auto_deletes, -1) == 0)
                     try:
                         pl = build_plan(decisions, base_count=len(base), p=p,
-                                        allow_bulk_delete=allow_bulk_delete,
+                                        allow_bulk_delete=allow_bulk_delete or no_deletes,
                                         trash_ok=trash_why is None,
                                         trash_reason=trash_why or "",
                                         # 폴더 삭제가 실제로 몇 건을 지우는지 환산하는 근거
@@ -2683,18 +2922,42 @@ def sync(
                     # 무인 삭제 등급화(I-A1') — 대량 게이트 통과분 중에서도 임계를
                     # 넘는 삭제는 떼어 보류한다. 화면 출력 **전에** 적용해, 사람이
                     # 보는 계획과 실행되는 계획이 같게 한다(I-A10).
+                    if unverified:
+                        # 목록을 못 읽어 되살아났는지 모르는 것은 어떤 실행도 지우지 않는다.
+                        unsure = [a for a in pl.actions if a.kind == KIND_LOCAL_TRASH
+                                  and any(a.key == k or a.key.startswith(k + "/")
+                                          for k in unverified)]
+                        if unsure:
+                            _defer_deletes(pl, unsure, _UNVERIFIED_GONE, tuple(base.keys()))
+                            log.warning("원격 목록을 못 읽어 삭제 %d건을 다음으로 미룸", len(unsure))
+                    unmet = _trash_over_unseen(pl, view, base)
+                    if unmet:
+                        _defer_deletes(pl, unmet, _UNSEEN_INSIDE, tuple(base.keys()))
+                        log.warning("확인하지 못한 원격 파일이 든 폴더 삭제 %d건을 미룸", len(unmet))
                     planned_deletes = pl.delete_count
                     deferred_deletes, defer_why = 0, ""
                     _max_del = _opt_int(max_auto_deletes, -1)
                     _max_del_mb = _opt_int(max_auto_delete_mb, -1)
-                    if _max_del >= 0:
+                    # 한 건씩의 신원 — 미리보기는 보고서에 적고, 나눠 지우는 실행은 대조한다.
+                    del_items = (_delete_items(pl, view=view, local=entries, base=base)
+                                 if dry_run or confirmed is not None else [])
+                    if confirmed is not None:
+                        # 사람이 확인한 것만 남긴다. 임계는 여기서 다시 보지 않는다 — 한 번에
+                        # 몇 건인지는 묶음을 고른 쪽이 이미 임계로 정했다.
+                        deferred_deletes = _keep_confirmed(pl, del_items, confirmed, base)
+                    elif _max_del >= 0:
                         deferred_deletes, defer_why = _apply_delete_grade(
                             pl, base, max_deletes=_max_del, max_mb=_max_del_mb,
                             base_count=len(base))
                     conflicts_deferred = _demote_conflicts(pl) if unattended else 0
 
                     _print_sync_plan(pl, stats, view)
-                    if deferred_deletes:
+                    if confirmed is not None:
+                        _out(f"  이번 묶음에서 지울 항목 {pl.delete_count}건"
+                             f" · 남겨 둔 항목 {deferred_deletes}건")
+                        log.info("확인된 삭제 묶음: 지울 항목 %d건 · 남김 %d건",
+                                 pl.delete_count, deferred_deletes)
+                    elif deferred_deletes:
                         _err(f"  무인 삭제 보류 {deferred_deletes}건 — {defer_why}")
                         log.warning("무인 삭제 보류 %d건 — %s", deferred_deletes, defer_why)
                     if conflicts_deferred:
@@ -2722,6 +2985,17 @@ def sync(
                         # 것 — 담을 수 없는 이름, 옮겨 들어온 것). 폴더와 함께 휴지통에 간다.
                         "extra_remote": delete_extra,
                     }
+                    if dry_run or confirmed is not None:
+                        # 자동 동기화 창이 목록을 보여 주고, 나눠 지울 묶음을 고르는 근거.
+                        # 나눠 지우는 실행에도 **이번 묶음이 아닌 것까지** 적는다 — 뒤 묶음의
+                        # 폴더에 방금 들어온 것은 이 실행만 본다(커서가 지나가면 안 보인다).
+                        run_report["deletes"]["items"] = [it for _a, it in del_items]
+                    if deferred_deletes:
+                        # 남겨 둔 것이 지난번과 같은가 — 같은 목록에 '아니오'라고 한 사람에게
+                        # 30분마다 다시 묻지 않기 위한 표식.
+                        run_report["deletes"]["deferred_fp"] = _sha16("\n".join(sorted(
+                            path_key(rel) for rel, why in pl.deferred
+                            if why in (defer_why, _NOT_THIS_BATCH))))
                     run_report["conflicts_deferred"] = conflicts_deferred
 
                     # 동의한 계획만 실행한다. 미리보기와 실행 사이(사람이 읽고 답하는 동안)에
@@ -2744,19 +3018,30 @@ def sync(
                     for _rel, _why in pl.reports:
                         log.info("보고: %s — %s", _rel, _why)
 
+                    def _count_open() -> list[str]:
+                        """남은 삭제를 세어 보고서에 적고, 이어 갈 원격 삭제 목록을 돌려준다."""
+                        still = _still_recorded(store, seen_deleted)
+                        run_report["deletes"]["open"] = _open_deletes(
+                            store, Path(p.local_root), local_gone, still)
+                        return still
+
                     if dry_run:
+                        _count_open()
                         _finish_report("dry_run")
                         _out("")
                         _out("dry-run — 아무것도 변경하지 않았습니다.")
                         raise typer.Exit(EXIT_OK)
 
+                    moved_ids = _follow_new_ids(store, view, entries, base)
+                    if moved_ids:
+                        log.info("같은 자리에 다시 만들어진 원격 항목 %d건의 id 를 갱신", moved_ids)
                     for rel, reason in stats.hash_failures:
                         _record_error(store, p.drive_id, rel, False, reason)
                     _mark_unsyncable_rows(store, p.drive_id, pl.unsyncable)
 
                     if not pl.actions:
                         store.set_meta(META_LAST_SYNC_AT, now_iso())
-                        _save_cursor(store, next_cursor, use_full)
+                        _save_cursor(store, next_cursor, use_full, undone=_count_open())
                         _finish_report("partial" if stats.hash_failures else "no_changes")
                         _out("")
                         _out("변경 없음.")
@@ -2772,8 +3057,31 @@ def sync(
                                       # 스캔이 못 읽은 경로는 실행 단계에서도 삭제 금지
                                       local_unobserved=[s.rel_path for s in scanner.skipped])
                     run_progress = _Progress("처리", every=20)
+                    trash_plan = [(a, effective_delete_count([a], tuple(base.keys())))
+                                  for a in pl.actions if a.kind in TRASH_KINDS]
                     report = ex.run(pl, on_progress=lambda _a: run_progress.tick())
                     run_progress.done()
+                    # 지운 것은 executor 가 base 에서 뺀다 — 남아 있으면 못 지운 것이다(열려
+                    # 있는 파일, 직전 변경 보호). 창이 "몇 건 지웠습니다"를 이 수로 말한다.
+                    run_report["deletes"]["done"] = sum(
+                        n for a, n in trash_plan if a.key not in base)
+                    run_report["deletes"]["failed"] = sum(
+                        n for a, n in trash_plan if a.key in base)
+                    if confirmed is not None:
+                        # 어느 항목인지도 남긴다. 폴더 안 건수는 실행 사이에 달라질 수 있어
+                        # (담을 수 없는 이름이 그 사이 기록되면 8건이 9건이 된다) 창은 사람이
+                        # 본 목록의 건수로 센다 — "(10/9) 지웠습니다"가 나오지 않게.
+                        tried = {id(a) for a, _n in trash_plan}
+                        run_report["deletes"]["done_ids"] = [
+                            it["id"] for a, it in del_items if id(a) in tried and a.key not in base]
+                        run_report["deletes"]["failed_ids"] = [
+                            it["id"] for a, it in del_items if id(a) in tried and a.key in base]
+                        # 왜 못 지웠는지는 실행기가 안다 — 창이 짐작해서 말하지 않게 넘긴다.
+                        why_not = {path_key(rel): str(why)
+                                   for rel, why in [*report.protected, *report.failures]}
+                        run_report["deletes"]["failed_why"] = {
+                            it["id"]: why_not.get(a.key, "") for a, it in del_items
+                            if id(a) in tried and a.key in base}
 
                     store.set_meta(META_LAST_SYNC_AT, now_iso())
                     # 이번에 원격 상태를 확인한 미완료 레코드에 확인 시각을 남긴다 —
@@ -2782,7 +3090,7 @@ def sync(
                         store.touch_seen(p.drive_id, sorted(view.probed_ids))
                     # 커서는 실행이 끝난 뒤에만 전진시킨다. 실패한 항목은 sync_status가
                     # 'synced'가 아니므로 다음 실행의 dirty 조회가 반드시 다시 확인한다.
-                    _save_cursor(store, next_cursor, use_full)
+                    _save_cursor(store, next_cursor, use_full, undone=_count_open())
                     _sync_summary(report, pl)
                     _finish_report(
                         "partial" if (report.failures or stats.hash_failures) else "ok",
@@ -2800,10 +3108,14 @@ def sync(
                         raise typer.Exit(EXIT_FAIL)
 
 
-def _save_cursor(store: Store, cursor, was_full: bool) -> None:
-    store.set_cursor(cursor)
-    if was_full:
-        store.set_meta(META_LAST_FULL_SCAN, now_iso())
+def _save_cursor(store: Store, cursor, was_full: bool, *, undone: list[str]) -> None:
+    """커서와 '보고도 못 지운 원격 삭제'를 **한 트랜잭션으로** 남긴다. 커서만 남으면 그 사이의
+    삭제를 영영 잊고, 목록만 남으면 다음 실행이 같은 변경을 다시 볼 뿐이라 해가 없다."""
+    with store.transaction():
+        store.set_meta(META_UNDONE_LOCAL_TRASH, json.dumps(undone) if undone else "")
+        store.set_cursor(cursor)
+        if was_full:
+            store.set_meta(META_LAST_FULL_SCAN, now_iso())
 
 
 def _mark_unsyncable_rows(store: Store, drive_id: str, rows: list[tuple[str, str]]) -> None:

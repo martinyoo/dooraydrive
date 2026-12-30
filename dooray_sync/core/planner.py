@@ -37,7 +37,8 @@ from .differ import (
     Decision,
 )
 
-__all__ = ["Action", "Plan", "BulkDeleteAbort", "BULK_DELETE_FLAG_HINT", "plan", "ACTION_LABEL"]
+__all__ = ["Action", "Plan", "BulkDeleteAbort", "BULK_DELETE_FLAG_HINT", "plan", "ACTION_LABEL",
+           "effective_delete_count"]
 
 # 계획 표에 쓰는 한국어 라벨
 ACTION_LABEL = {
@@ -163,7 +164,8 @@ def _under(key: str, prefix_key: str) -> bool:
     return bool(prefix_key) and key.startswith(prefix_key + "/")
 
 
-def _effective_delete_count(deletes: Sequence[Decision], base_keys: Sequence[str]) -> int:
+def effective_delete_count(deletes: Sequence[Decision | Action],
+                           base_keys: Sequence[str]) -> int:
     """**실제로 사라질 항목 수.**
 
     폴더 삭제는 하위에 재귀 적용되므로 Action 1건이 수천 개를 지울 수 있다. 게이트가
@@ -225,7 +227,7 @@ def plan(decisions: Sequence[Decision], *, base_count: int = 0, p: Profile | Non
     # 5) 대량 삭제 게이트 — 실행 전에 전부 막는다
     #    세는 값은 Action 수가 아니라 **실제로 사라질 항목 수**다(폴더는 하위 재귀).
     deletes = [d for d in live if d.kind in TRASH_KINDS]
-    effective = _effective_delete_count(deletes, tuple(base_keys))
+    effective = effective_delete_count(deletes, tuple(base_keys))
     out.delete_count = effective
     out.delete_actions = len(deletes)
     if deletes and not allow_bulk_delete:

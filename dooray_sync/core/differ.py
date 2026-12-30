@@ -121,7 +121,14 @@ def _remote_changed(rec: FileRecord, r: RemoteEntry) -> bool:
     **version만 보면 안 된다** — 이름 변경은 version을 올리지 않는다(R13 실측).
     같은 키(=같은 경로)에서의 개명은 있을 수 없으므로 여기서는 version·size·md5를 본다.
     경로가 바뀌는 개명/이동은 file_id 역색인으로 따로 잡는다(결정표 12).
+
+    같은 자리의 **file_id 가 다르면 다른 파일이다**(지우고 같은 이름으로 다시 올림). 새 파일은
+    늘 version 1 이라 한 번도 안 고친 파일과 크기까지 같으면 구별되지 않고, 목록 응답에는
+    hash 가 없다. md5 로 같음을 확인하지 못했으면 바뀐 것으로 본다 — 아니면 본 적 없는 원격
+    파일이 '변경 없음'이 되어, 로컬 폴더를 지울 때 함께 휴지통에 간다(2026-12-30 재현).
     """
+    if rec.file_id and r.file_id and rec.file_id != r.file_id and not (rec.remote_md5 and r.md5):
+        return True
     if rec.remote_version is not None and r.version is not None:
         if int(rec.remote_version) != int(r.version):
             return True

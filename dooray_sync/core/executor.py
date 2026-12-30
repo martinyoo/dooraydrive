@@ -30,6 +30,7 @@ from ..util.hashing import md5_file
 from ..util.paths import (
     ext_path,
     local_path,
+    matches_any,
     path_key,
     rel_posix,
     server_name_will_differ,
@@ -55,10 +56,16 @@ from .differ import (
 )
 from .journal import SyncJournal
 from .planner import Plan
+from .scanner import ALWAYS_EXCLUDE
 
 __all__ = ["SyncExecutor", "ExecReport", "LocalChangedDuringSync"]
 
 log = logging.getLogger(__name__)
+
+# Windows 가 폴더마다 스스로 만드는 파일. 동기화하지 않으므로 스캔에 없는데, 이것을 '방금 생긴
+# 파일'로 읽으면 원격에서 지워진 폴더를 몇 번 동의해도 영영 못 지운다(2026-12-30 재현).
+# 제외 규칙 전체로 넓히지 않는다 — ~$문서(열려 있음)·.git·사용자가 제외한 폴더는 사람 것이다.
+_FOLDER_LITTER = frozenset({"desktop.ini", "thumbs.db"})
 
 
 class LocalChangedDuringSync(RuntimeError):
@@ -791,6 +798,11 @@ class SyncExecutor:
                 entry = snapshot.get(path_key(rel))
                 st = _stat_or_none(full)
                 if entry is None:
+                    if name.lower() in _FOLDER_LITTER:
+                        continue
+                    if matches_any(rel, [*self.p.exclude, *ALWAYS_EXCLUDE]):
+                        raise LocalChangedDuringSync(
+                            f"동기화하지 않는 파일이 들어 있어 폴더를 지우지 않았습니다: {rel}")
                     raise LocalChangedDuringSync(
                         f"스캔 이후 생긴 파일이 있어 폴더를 지우지 않았습니다: {rel}")
                 if st is not None and (st.st_mtime_ns, st.st_size) != (entry.mtime_ns, entry.size):

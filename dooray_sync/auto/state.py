@@ -63,6 +63,9 @@ class AutoState:
         # 루프의 진짜 state.json을 몰래 읽어, 날짜가 지나며 값이 쌓이자
         # 결정론적이어야 할 판정 테스트가 실제 기기 상태에 따라 흔들렸다.
         self.data: dict[str, Any] = load_state() if data is None else dict(data)
+        # 이 창이 거둔 '아니오' {프로파일: 거둔 값}. 저장하지 않는다 — 다른 창이 디스크에
+        # 적어 둔 답을 가져올 때, 방금 거둔 것과 새로 적힌 것을 가르는 데만 쓴다.
+        self.lifted: dict[str, str] = {}
 
     # ---------- 하루 경계 ----------
     @property
