@@ -145,6 +145,38 @@ def local_path(root: Path, rel_posix_path: str) -> Path:
     return Path(str(root).rstrip("\\/") + "\\" + "\\".join(parts))
 
 
+def real_path(root: Path, rel_posix_path: str, *, listing: bool = True) -> Path:
+    """local_path 와 같되, 그 이름이 디스크에 **다른 표기로** 있으면 디스크의 표기를 쓴다.
+
+    맥에서 온 한글 이름은 자모가 풀린 채(NFD) 저장돼 있다. NTFS 는 그것을 우리가 쓰는 표기(NFC)와
+    다른 이름으로 보므로, local_path 로 찾으면 "없다"고 나온다. 그 말을 믿고 지웠다고 적거나 그
+    자리에 새 파일을 놓으면 같은 이름의 파일이 둘이 되고, 다음 실행이 옛것을 '고친 것'으로 읽어
+    원격의 최신본을 덮었다(2026-12-30 재현). 아무것도 없으면 local_path 와 같다.
+
+    listing=False 면 폴더 목록을 읽지 않고 자모가 다 풀린 이름만 찾아본다. 파일을 하나 받을 때마다
+    목록을 읽으면 파일이 4천 개인 폴더의 첫 동기화가 세 배 넘게 걸린다 — 일부만 풀린 드문 이름이
+    없는 것을 스캔이 이미 봤을 때 쓴다.
+    """
+    path = local_path(root, rel_posix_path)
+    if str(rel_posix_path or "").isascii() or os.path.lexists(ext_path(path)):
+        return path
+    cur = str(root).rstrip("\\/")
+    for name in [p for p in str(rel_posix_path).replace("\\", "/").split("/") if p and p != "."]:
+        if not name.isascii() and not os.path.lexists(ext_path(f"{cur}\\{name}")):
+            apart = unicodedata.normalize("NFD", name)
+            if os.path.lexists(ext_path(f"{cur}\\{apart}")):
+                name = apart
+            elif listing:
+                try:
+                    names = os.listdir(ext_path(cur + "\\"))
+                except OSError:
+                    names = []
+                want = path_key(name)
+                name = next((n for n in names if path_key(n) == want), name)
+        cur = f"{cur}\\{name}"
+    return Path(cur)
+
+
 def join_remote(parent_path: str, name: str) -> str:
     """원격 전체 경로 = parent_path + '/' + name.
 
@@ -218,6 +250,9 @@ def matches_any(rel_path: str, patterns: Sequence[str]) -> bool:
 
     패턴이 '/'로 끝나면 디렉터리 접두 매칭(예: '.dooraysync/'), 아니면 전체 경로와
     각 컴포넌트 양쪽에 매칭한다(예: '*.tmp'는 'a/b.tmp'도 매치).
+    **폴더가 걸리면 그 안의 것도 걸린다** — 스캐너는 걸린 폴더에 들어가지 않는다. 안의 것을 따로
+    '제외 아님'이라고 답하면 이 PC 에서 지운 것으로 읽혀, 'A/old' 를 제외하자 아무도 손대지 않은
+    파일이 원격 휴지통에 갔다(0.3.7 까지, 2026-12-30 검토에서 재현).
     Windows 대소문자 무시를 반영해 양쪽을 casefold한 뒤 fnmatchcase를 쓴다
     (fnmatch.fnmatch는 normcase가 '/'를 '\\'로 바꿔 패턴을 망가뜨린다).
     """
@@ -241,7 +276,7 @@ def matches_any(rel_path: str, patterns: Sequence[str]) -> bool:
             elif any(fnmatchcase(c, d) for c in comps):
                 return True
             continue
-        if fnmatchcase(key, pat):
+        if any(fnmatchcase("/".join(comps[:i]), pat) for i in range(1, len(comps) + 1)):
             return True
         if any(fnmatchcase(c, pat) for c in comps):
             return True

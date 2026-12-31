@@ -5,12 +5,15 @@
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as _dt
 import hashlib
 import os
+import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import typer
 
@@ -1269,8 +1272,11 @@ def test_relist_marks_nested_folders_as_covered():
     for i, fid in enumerate(("A", "B", "C")):
         client.push_change(fid, "/", revision=i + 1)
 
-    view = RemoteCollector(DriveAPI(client), "d", "", "root").delta(Cursor())
-    assert view.subtrees_relisted == 1, (
+    drive, listed = DriveAPI(client), []
+    real = drive.iter_children
+    drive.iter_children = lambda d, fid, *a, **k: listed.append(fid) or real(d, fid, *a, **k)
+    view = RemoteCollector(drive, "d", "", "root").delta(Cursor())
+    assert view.subtrees_relisted == 1 and len(listed) == len(set(listed)), (
         f"중첩 폴더를 {view.subtrees_relisted}번 재열람했다 — 델타가 전체 순회보다 비싸진다")
 
 
@@ -2135,6 +2141,191 @@ def test_init_then_sync_downloads_instead_of_deleting():
     had = B("a.txt", md5="aa", ver=1, size=10)
     d3, _ = diff(base={k: had}, local={}, remote=view, propagate_deletes=True)
     assert [(x.case, x.kind) for x in d3] == [(7, KIND_REMOTE_TRASH)]
+
+
+# =========================================================== 원격 삭제가 일시 오류를 만났을 때
+class _FlakyTrashDrive(_FakeDrive):
+    """휴지통 요청이 지정한 횟수만큼 실패하는 원격. 델타 실행도 할 수 있다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trash_errors: list[BaseException] = []
+        self.trash_calls: list[str] = []
+
+    def move_to_trash(self, drive_id, file_id):
+        self.trash_calls.append(file_id)
+        if self.trash_errors:
+            raise self.trash_errors.pop(0)
+        super().move_to_trash(drive_id, file_id)
+
+    def advance_to_tip(self, drive_id, cursor):
+        return Cursor(revision=10)          # 0 이면 매번 전체 순회로 자동 전환된다
+
+    def iter_changes(self, drive_id, cursor, size=200, max_pages=1000):
+        return iter(())                     # 로컬에서 지운 것은 changes 에 나오지 않는다
+
+
+@contextlib.contextmanager
+def _flaky_sync(tmp_path: Path):
+    """실제 CLI 를 여러 번 돌리는 환경. 폴더 F(파일 7개)와 a.txt 를 받아 둔 상태로 시작한다.
+
+    실행기만 따로 돌리면 안 된다 — 다음 실행의 저널 복구(recover)가 sync_status 를 다시
+    쓰므로, 두 실행 사이의 그 단계까지 지나야 실제와 같다.
+    """
+    import json
+
+    from dooray_sync import config as cfg
+    from dooray_sync.cli import main as cli
+
+    os.environ[cfg.ENV_CONFIG_DIR] = str(tmp_path / "cfg")
+    os.environ[cfg.ENV_STATE_DIR] = str(tmp_path / "state")
+    os.environ["DOORAY_API_TOKEN"] = "테스트토큰" + "x" * 30
+    root = tmp_path / "local"
+    os.makedirs(ext_path(root), exist_ok=True)
+
+    drive = _FlakyTrashDrive()
+    folder = drive.put("F", "root", type_="folder")
+    for i in range(7):
+        drive.put(f"f{i}.txt", folder, f"F{i}".encode())
+    single = drive.put("a.txt", "root", b"A")
+
+    @contextlib.contextmanager
+    def fake_api(p, log):
+        yield drive
+
+    report = tmp_path / "report.json"
+
+    def run(**kw) -> dict:
+        args = dict(profile="fl", dry_run=False, full=False, propagate_deletes=True,
+                    allow_bulk_delete=False, md5_probes=200, verbose=False,
+                    report_json=str(report))
+        args.update(kw)
+        rc = 0
+        report.unlink(missing_ok=True)
+        try:
+            cli.sync(**args)
+        except (SystemExit, typer.Exit) as exc:
+            rc = getattr(exc, "exit_code", None) or getattr(exc, "code", 0) or 0
+        rep = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+        return {**rep, "rc": rc}
+
+    def record(rel: str) -> FileRecord | None:
+        with Store(cfg.db_path("fl")) as st:
+            return st.get_by_path("d", rel)
+
+    def dirty() -> list[str]:
+        with Store(cfg.db_path("fl")) as st:
+            return st.dirty_file_ids("d")
+
+    real_api = cli._drive_api
+    cli._drive_api = fake_api
+    try:
+        cfg.save_config(cfg.Profile(name="fl", drive_id="d", local_root=str(root),
+                                    bulk_delete_abort_count=0, bulk_delete_abort_ratio=0))
+        assert run()["rc"] == 0
+        assert (root / "F" / "f6.txt").exists() and (root / "a.txt").exists()
+        yield SimpleNamespace(drive=drive, root=root, run=run, record=record, dirty=dirty,
+                              folder=folder, single=single)
+    finally:
+        cli._drive_api = real_api
+        for k in (cfg.ENV_CONFIG_DIR, cfg.ENV_STATE_DIR, "DOORAY_API_TOKEN"):
+            os.environ.pop(k, None)
+
+
+def _check_folder_delete_survives_errors(tmp_path: Path, *, full: bool,
+                                         errors: list[BaseException]) -> None:
+    with _flaky_sync(tmp_path) as e:
+        shutil.rmtree(e.root / "F")
+        e.drive.trash_errors = list(errors)
+        for n in range(1, len(errors) + 1):
+            assert e.run(full=full)["rc"] != 0, "실패한 삭제가 성공으로 끝났다"
+            assert e.drive.trash_calls == [e.folder] * n, (
+                f"폴더 삭제를 잊고 다른 일을 했다: {e.drive.trash_calls}")
+            assert not (e.root / "F").exists(), "지운 폴더를 로컬에 다시 만들었다"
+
+            # 미리보기와 실행이 같은 판정을 내야 한다 — 다르면 동의한 계획이 매번 어긋난다
+            seen = e.run(full=full, dry_run=True)
+            assert seen["plan"]["counts"] == {"REMOTE_TRASH": 1}, seen["plan"]
+
+        done = e.run(full=full)
+        assert done["rc"] == 0 and done["plan"]["counts"] == {"REMOTE_TRASH": 1}, done
+        assert e.folder in e.drive.trashed, "원격에 폴더가 남았다"
+        assert not (e.root / "F").exists(), "빈 폴더가 로컬에 남았다"
+        assert e.record("F") is None and e.record("F/f0.txt") is None
+        assert e.run(full=full)["outcome"] == "no_changes"
+
+
+def test_failed_folder_trash_is_retried_in_full_mode(tmp_path: Path):
+    """폴더 삭제가 503 을 만나도 다음 실행이 다시 지운다(2026-12-30 재현).
+
+    실패 표시를 '아직 로컬에 만든 적 없음'으로 읽어 지운 폴더를 되살렸다. 폴더 삭제는
+    잊히고 안의 파일만 낱개로 지워져, 빈 폴더가 양쪽에 계속 남았다.
+    """
+    _check_folder_delete_survives_errors(
+        tmp_path, full=True, errors=[DoorayApiError("일시 오류", status=503)] * 2)
+
+
+def test_failed_folder_trash_is_retried_in_delta_mode(tmp_path: Path):
+    _check_folder_delete_survives_errors(
+        tmp_path, full=False, errors=[DoorayApiError("일시 오류", status=503)] * 2)
+
+
+def test_folder_trash_interrupted_midway_is_retried(tmp_path: Path):
+    """실패가 아니라 **중단**(Ctrl+C·강제 종료)이어도 같다. 이때는 저널 복구만 표시를 남긴다."""
+    _check_folder_delete_survives_errors(tmp_path, full=False, errors=[KeyboardInterrupt()])
+
+
+def test_failed_folder_trash_stays_on_the_recheck_list(tmp_path: Path):
+    """실패한 항목은 'synced' 로 남지 않는다 — 델타가 다시 확인하는 근거다(I6)."""
+    with _flaky_sync(tmp_path) as e:
+        shutil.rmtree(e.root / "F")
+        e.drive.trash_errors = [DoorayApiError("일시 오류", status=503)]
+        e.run()
+        rec = e.record("F")
+        assert rec.sync_status != "synced" and "일시 오류" in rec.error_msg
+        assert e.dirty() == [e.folder]
+
+
+def test_failed_file_trash_is_retried(tmp_path: Path):
+    """파일은 기준선(local_md5)으로 판정하므로 실패 표시에 흔들리지 않는다 — 그대로여야 한다."""
+    for full in (True, False):
+        with _flaky_sync(tmp_path / str(full)) as e:
+            os.remove(e.root / "a.txt")
+            e.drive.trash_errors = [DoorayApiError("일시 오류", status=503)]
+            assert e.run(full=full)["rc"] != 0
+            assert e.dirty() == [e.single]
+            done = e.run(full=full)
+            assert done["rc"] == 0 and done["plan"]["counts"] == {"REMOTE_TRASH": 1}, done
+            assert e.drive.trash_calls == [e.single] * 2
+            assert not (e.root / "a.txt").exists() and e.record("a.txt") is None
+
+
+def test_file_added_after_the_failed_folder_trash_survives(tmp_path: Path):
+    """다시 지우러 갈 때도 보존이 이긴다 — 그 사이 다른 PC 가 넣은 파일은 폴더째 지우지 않는다."""
+    with _flaky_sync(tmp_path) as e:
+        shutil.rmtree(e.root / "F")
+        e.drive.trash_errors = [DoorayApiError("일시 오류", status=503)]
+        e.run()
+        new = e.drive.put("새파일.txt", e.folder, b"NEW")
+        e.run(full=True)
+        assert new not in e.drive.trashed and e.folder not in e.drive.trashed
+        assert (e.root / "F" / "새파일.txt").read_bytes() == b"NEW"
+
+
+def test_folder_never_made_locally_is_still_created_after_a_failure(tmp_path: Path):
+    """반대 방향이 더 위험하다: 만들다 실패한 폴더를 '지웠다'로 읽으면 원격을 지운다."""
+    root, store, _p = _setup(tmp_path)
+    k = path_key("폴더")
+    view = RemoteView(is_complete=True, entries={k: R("폴더", is_dir=True, fid="D1")})
+    store.upsert_file(FileRecord(drive_id="d", rel_path="폴더", file_id="D1", is_dir=True,
+                                 sync_status="error"))
+    jid = SyncJournal(store).begin(KIND_MKDIR_LOCAL, "폴더", detail={"is_dir": True})
+    store.journal_phase(jid, "started")
+    for step in ("복구 전", "복구 후"):
+        d, _ = diff(base=store.all_by_key("d"), local={}, remote=view, propagate_deletes=True)
+        assert [x.kind for x in d] == [KIND_MKDIR_LOCAL], f"{step}: 원격 폴더를 지우려 한다"
+        recover(store, "d", root)
+    store.close()
 
 
 def _run_all() -> int:

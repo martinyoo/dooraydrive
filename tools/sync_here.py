@@ -607,6 +607,8 @@ def _run_sync(name: str, root: str, extra: list[str]) -> int:
         _note_baseline(name, root)
     if rc != 0 and report and "--dry-run" not in extra:
         _note_bulk_delete(name, root, report)
+    if report and "--dry-run" not in extra:
+        _note_late_deletes(name, root, report)
     if report:
         try:
             os.unlink(report)
@@ -647,6 +649,7 @@ _PENDING_CONFLICTS: list[tuple[str, str, int]] = []
 # (프로파일, 로컬 루트, 중단 사유) — 대량 삭제 게이트가 sync를 통째로 막은 경우.
 # 감지는 --report-json의 outcome이다(화면 파싱 금지 — 문구가 바뀌면 조용히 깨진다).
 _PENDING_DELETES: list[tuple[str, str, str]] = []
+_PENDING_LATE: list[tuple[str, str, int]] = []      # 묻기 전에는 지우지 않는 삭제 (이름, 폴더, 건수)
 
 # (프로파일, 로컬 루트, 건수) — 원격에는 있는데 로컬 기준선이 없어 sync가 '보호'로
 # 건너뛴 것들. reconcile로만 풀린다.
@@ -709,6 +712,19 @@ def _note_bulk_delete(name: str, root: str, report_path: str) -> None:
             return
         why = str(rep.get("error") or "").strip().splitlines()
         _PENDING_DELETES.append((name, root, why[0] if why else "대량 삭제로 판단해 중단"))
+    except Exception:   # noqa: BLE001
+        return
+
+
+def _note_late_deletes(name: str, root: str, report_path: str) -> None:
+    """이 실행이 '물어보고 지울 것'을 남겼는지(보고서 deletes.ask) 적어 둔다."""
+    try:
+        import json
+
+        with open(report_path, encoding="utf-8") as f:
+            info = json.load(f).get("deletes") or {}
+        if info.get("ask") and int(info.get("deferred") or 0) > 0:
+            _PENDING_LATE.append((name, root, int(info["deferred"])))
     except Exception:   # noqa: BLE001
         return
 
@@ -881,7 +897,8 @@ def bulk_delete_flow(name: str, *, run, ask, base=(), report_path: str = "") -> 
     base = list(base)
     preview = _new_report_path()
     try:
-        rc = run(["sync", *base, "--dry-run", "--allow-bulk-delete", "--report-json", preview])
+        rc = run(["sync", *base, "--dry-run", "--preview-asked", "--allow-bulk-delete",
+                  "--report-json", preview])
         rep = _read_json(preview)
     finally:
         try:
@@ -897,6 +914,10 @@ def bulk_delete_flow(name: str, *, run, ask, base=(), report_path: str = "") -> 
         count, extra = 0, 0
     if rc != 0 or str(rep.get("outcome") or "") != "dry_run" or not fp:
         print(f"  미리보기를 만들지 못했습니다(종료코드 {rc}) — 아무것도 지우지 않았습니다.")
+        return BULK_PREVIEW_FAILED, rc
+    if count <= 0 and deletes.get("open"):
+        print("  지금은 원격이나 로컬을 확인하지 못한 항목이 있어 지울 목록을 만들 수 없습니다 — "
+              "아무것도 지우지 않았습니다. 다음 차례에 다시 봅니다.")
         return BULK_PREVIEW_FAILED, rc
     if count <= 0:
         print("  지금 계획에는 지울 것이 없습니다 — 아무것도 하지 않았습니다.")
@@ -1045,21 +1066,22 @@ def gradual_delete_flow(name: str, *, run, ask, max_count: int, max_mb: int, bas
     건수는 모두 **사람이 본 항목**으로 센다 — 실행이 센 수를 쓰면 폴더 안 건수가 달라질 때
     "(10/9) 지웠습니다"가 나온다.
     run/ask/base/report_path 는 bulk_delete_flow 와 같다.
-    반환: (결과, 종료코드, 마지막 보고, {"total", "done", "unseen"}). unseen 은 **사람이 못 본
+    반환: (결과, 종료코드, 마지막 보고, {"total", "done", "unseen", "aside"}). aside 는 두레이의 폴더를 읽지
+    못해 **목록에 넣지 못한** 건수, unseen 은 **사람이 못 본
     것이 섞여 남겨 둔 것이 있다**는 뜻이다 — 부르는 쪽은 그 폴더의 다음 삭제를 건수와
     관계없이 다시 물어야 한다. 남은 것이 임계 이하라고 다음 차례가 묻지 않고 지우면, 여기서
     남겨 둔 까닭이 사라진다(2026-12-30 재검토에서 재현).
     """
     base = list(base)
-    info = {"total": 0, "done": 0, "unseen": False}
+    info = {"total": 0, "done": 0, "unseen": False, "aside": 0}
     preview = _new_report_path()
     try:
-        rc = run(["sync", *base, "--dry-run", "--report-json", preview])
+        rc = run(["sync", *base, "--dry-run", "--preview-asked", "--report-json", preview])
         rep = _read_json(preview)
     finally:
         _unlink_quiet(preview)
     if str(rep.get("outcome") or "") == "aborted_bulk_delete":
-        print("  그 사이 지울 것이 늘어 대량 삭제 기준을 넘었습니다 — 아무것도 지우지 않았습니다.")
+        print("  지울 것이 대량 삭제 기준을 넘습니다 — 아직 아무것도 지우지 않았습니다.")
         return BULK_GREW, rc, rep, info
     deletes = rep.get("deletes") if isinstance(rep.get("deletes"), dict) else {}
     items = deletes.get("items")
@@ -1089,6 +1111,10 @@ def gradual_delete_flow(name: str, *, run, ask, max_count: int, max_mb: int, bas
     if extra:
         print(f"  지울 원격 폴더 안에는 이 PC 에 없는 항목도 {extra}건 보입니다 — 폴더와 함께 "
               "Dooray 휴지통으로 갑니다.")
+    info["aside"] = int(deletes.get("aside") or 0)
+    if info["aside"]:
+        print(f"  지울 것으로 나왔지만 지금 두레이에서 확인할 수 없는 {info['aside']}건은 이 목록에 없습니다 — "
+              "그대로 둡니다.")
     print("  로컬은 휴지통으로, 원격은 Dooray 휴지통으로 보냅니다. 업로드·받기 같은 다른 변경도 "
           "평소대로 함께 동기화합니다.")
     if not ask(f"  이 {total}건을 지울까요? [y/N]: "):
@@ -1238,6 +1264,48 @@ def _offer_bulk_delete(extra: list[str]) -> set[str]:
         print(f"(삭제 안내를 마치지 못했습니다 — 동기화 결과에는 영향 없음: "
               f"{type(exc).__name__}: {exc})")
     return resolved
+
+
+def _offer_late_deletes(extra: list[str]) -> None:
+    """물어보고 지울 것을 목록으로 보여 주고, 동의하면 지운다(기본값 '아니오').
+
+    둘이다. '원격 목록에 없다'는 것만으로 찾아낸 것 — 지워진 것인지 동기화하지 않는 폴더로 옮겨진
+    것인지 알 수 없다. 그리고 두레이의 그 폴더에 이 PC 가 받지 않은 파일이 든 것 — 함께 지워진다. 자동 동기화 창과 같은 gradual_delete_flow 하나를 쓴다."""
+    pending = list(_PENDING_LATE)
+    _PENDING_LATE.clear()
+    if not pending:
+        return
+    try:
+        from dooray_sync.config import load_auto
+
+        auto = load_auto()
+        print()
+        print("=" * 70)
+        print("물어보고 지울 것이 있습니다 — 아직 아무것도 지우지 않았습니다.")
+        print("  원격 목록에서 보이지 않는 것(웹에서 지워졌거나, 동기화하지 않는 폴더로 옮겨진 것)이거나,")
+        print("  두레이의 그 폴더 안에 이 PC 가 받지 않은 파일이 있는 것입니다.")
+        for name, root, n in pending:
+            print(f"  [{name}] {n}건   {root}")
+        if "--dry-run" in extra or "--unattended" in extra:
+            return
+        for name, root, _n in pending:
+            print()
+            print(f"[프로파일 '{name}'] {root}")
+            def run(args, _n=name):
+                return _run_child(_n, args[0], *args[1:])
+
+            result, *_rest = gradual_delete_flow(
+                name, ask=_ask_fresh, run=run,
+                max_count=max(1, int(auto["max_auto_deletes"])),
+                max_mb=max(1, int(auto["max_auto_delete_mb"])))
+            if result == BULK_GREW:         # 나눠 지울 수 없을 만큼 많다 — 그쪽 질문으로 잇는다
+                result, _rc = bulk_delete_flow(name, ask=_ask_fresh, run=run)
+            if result != BULK_DONE:
+                print("  이 PC 의 것은 그대로 둡니다. 다음에 다시 묻습니다.")
+    except (Exception, KeyboardInterrupt) as exc:   # noqa: BLE001
+        print()
+        print(f"(삭제 안내를 마치지 못했습니다 — 동기화 결과에는 영향 없음: "
+              f"{type(exc).__name__}: {exc})")
 
 
 def _offer_reconcile(extra: list[str]) -> None:
@@ -1719,6 +1787,7 @@ def main(argv: list[str]) -> int:
     # [FAILED] 와 재시도를 띄운다(다시 실행하면 같은 프로파일을 또 동기화한다).
     resolved = _offer_bulk_delete(extra) or set()
     failed = [n for n in failed if n not in resolved]
+    _offer_late_deletes(extra)
     _offer_resolve(extra)
     _offer_reconcile(extra)
 

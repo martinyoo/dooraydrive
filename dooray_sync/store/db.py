@@ -14,7 +14,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from ..api.models import Cursor
 from ..util.paths import ext_path, path_key, to_nfc
@@ -35,6 +35,38 @@ META_REMOTE_ROOT_ID = "remote_root_id"   # 동기화 루트 폴더의 앵커(원
 # 원격에서 지워진 것을 봤지만 로컬을 아직 지우지 못한 항목의 file_id 목록(JSON).
 # changes 의 deleted 는 한 번만 온다 — 커서가 지나가면 다시 볼 길이 없어 따로 적어 둔다.
 META_UNDONE_LOCAL_TRASH = "undone_local_trash"
+# 원격에서 봤지만 이 PC 에 아직 반영하지 못한 항목의 [file_id, 경로] 목록(JSON). 위와 같은
+# 이유다 — changes 는 같은 변경을 두 번 말하지 않는다.
+META_LEFT_BEHIND = "left_behind_remote"
+# 원격에서 동기화 범위 **밖으로** 옮겨진 것을 본 항목의 file_id 목록(JSON). 지운 것이 아니라 로컬은
+# 그대로 두는데, 이것도 한 번만 온다 — 잊으면 전체 순회가 '목록에 없으니 지워졌다'로 읽는다.
+META_MOVED_OUT = "moved_out_remote"
+# 그 가운데 지워졌다고 들었는데 정말인지 확인하지 못한 것 — {file_id: [종류, 물어본 실행 수]}(JSON). 다시 묻지 않으면
+# 정말 지워진 것의 사본이 이 PC 에 영영 남아 그 이름을 막는다.
+META_OUTSIDE_TOLD = "outside_told"
+# '1' 이면 다음 sync 를 전체 순회로 한 번 돌린다 — 이름이 바뀐 항목이 옮겨 올 자리를 막고 있는
+# 것이 원격에서 지워졌는지 델타로는 알 수 없을 때(삭제를 잊던 0.3.7 이전의 기록) 적는다.
+META_RECHECK_FULL = "recheck_full"
+# 사람에게 **반드시 묻고** 지울 항목의 file_id 목록(JSON) — 시키지 않은 전체 순회가 '목록에 없다'는
+# 것만으로 찾아낸 삭제다. 실행 보고에만 적으면 창이 닫히거나 폴더 이동에 함께 미뤄진 순간 잊어,
+# 다음 실행이 평범한 삭제로 읽고 묻지 않고 지운다(2026-12-30 검토에서 재현).
+META_ASK_FIRST = "ask_first"
+# 동기화 범위 밖에 있던(또는 있었을 수 있는) 것이 돌아왔는데 아직 이 PC 와 맞춰 보지 못한 항목의
+# file_id 목록(JSON). 밖에 있는 동안 사람이 이 PC 의 사본을 치웠으면 다시 받아야 하는데, 폴더가 돌아온
+# 것만 보고 '밖에 있다'는 표시를 거두면 안의 것은 '이 PC 에서 지웠다'로 읽혀 원격 휴지통에 갔다.
+META_CAME_BACK = "came_back"
+# 지워진 줄 아는 항목이 되살아나 있을지 모르는 폴더 — {file_id: {폴더 file_id: 기다린 횟수}}(JSON). 되살린 폴더의
+# 소식은 폴더 하나로 한 번만 온다. 그때 목록을 못 읽었으면, 읽을 때까지 그 삭제를 믿지 않는다.
+META_MAYBE_IN = "maybe_in"
+# 지워진 폴더 가운데 기록이 이미 없는 것의 file_id 목록(JSON) — 그 자리에 새 폴더가 와서 기록이 바뀌었다.
+# 안에 있던 것의 삭제가 남아 있는 동안만 적는다. 잊으면 그 폴더를 다른 이름으로 되살렸을 때 '모르는 폴더'라,
+# 살아 있는 파일을 묻지 않고 이 PC 의 휴지통에 보낸다.
+META_GONE_FOLDERS = "gone_folders"
+# 이 PC 에서 사라졌는데 두레이가 몇 번째 답하지 않는가 — {file_id: 횟수}(JSON). 함께 사라진 것을 셀 때만 쓴다.
+# 영영 답이 없는 옛 항목 하나가 평범한 삭제를 언제까지나 질문으로 만들지 않게 한다.
+META_UNASKED = "unasked_runs"
+# 서버가 보여 주지 않겠다고 한 항목이 지금까지 몇 번 거절됐는가 — {file_id: 횟수}(JSON).
+META_REFUSALS = "refusals"
 
 # journal.detail 안에 심는 예약 키 — phase 행이 어느 begin 항목에 속하는지 역참조용.
 # 스키마에 링크 컬럼을 추가할 수 없어(규약 §9 DDL 고정) detail JSON에 보관한다.
@@ -422,11 +454,13 @@ class Store:
                 total += int(cur.rowcount or 0)
         return total
 
-    def move_record(self, drive_id: str, old_key: str, new_rel_path: str) -> None:
+    def move_record(self, drive_id: str, old_key: str, new_rel_path: str, *,
+                    replace: bool = False) -> None:
         """레코드 하나의 경로를 옮긴다(이동/개명 반영).
 
         대상 키가 이미 다른 레코드에 잡혀 있으면 ValueError — UNIQUE 위반을 조용한
-        데이터 손실(덮어쓰기)로 바꾸지 않는다.
+        데이터 손실(덮어쓰기)로 바꾸지 않는다. `replace=True` 면 그 레코드를 지우고 옮긴다 —
+        **디스크에서 그 자리가 비어 있던 것을 확인한 이동만** 쓴다(파일 없는 기록만 남은 것).
         """
         new_rel = to_nfc(new_rel_path)
         new_key = path_key(new_rel)
@@ -437,7 +471,9 @@ class Store:
                     (drive_id, new_key),
                 ).fetchone()
                 if clash is not None:
-                    raise ValueError(f"이동 대상 경로에 이미 레코드가 있습니다: {new_rel}")
+                    if not replace:
+                        raise ValueError(f"이동 대상 경로에 이미 레코드가 있습니다: {new_rel}")
+                    conn.execute("DELETE FROM files WHERE id = ?", (clash["id"],))
             cur = conn.execute(
                 "UPDATE files SET rel_path = ?, rel_path_key = ? "
                 "WHERE drive_id = ? AND rel_path_key = ?",
@@ -446,12 +482,17 @@ class Store:
             if cur.rowcount == 0:
                 raise KeyError(f"옮길 레코드가 없습니다: {old_key}")
 
-    def move_subtree(self, drive_id: str, old_rel_prefix: str, new_rel_prefix: str) -> int:
+    def move_subtree(self, drive_id: str, old_rel_prefix: str, new_rel_prefix: str, *,
+                     replace: bool = False) -> int:
         """폴더 이동/개명 시 **하위 전체**의 경로를 한 트랜잭션으로 옮긴다. 반환: 옮긴 건수.
 
         폴더만 옮기고 자손 레코드를 옛 경로에 남겨 두면, 다음 스캔에서 자손이 통째로
         '로컬 삭제 + 로컬 신규'로 보인다 — 삭제 전파가 켜져 있으면 그대로 대량 오삭제다.
         그래서 이 갱신은 폴더 이동과 같은 트랜잭션 안에서 일어나야 한다.
+
+        `replace` 는 move_record 와 같다 — 목적지에 파일 없이 기록만 남은 것을 지우고 옮긴다.
+        폴더째 비어 있던 자리이므로 **그 아래 기록 전부**다. 이름이 겹치는 것만 지우면, 떠난 옛
+        폴더의 기록이 옮겨 온 폴더의 파일과 짝지어진다(2026-12-30 무작위 검사에서 재현).
         """
         old_prefix = to_nfc(old_rel_prefix).strip("/")
         new_prefix = to_nfc(new_rel_prefix).strip("/")
@@ -468,11 +509,19 @@ class Store:
                 "AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\') ORDER BY id",
                 (drive_id, old_key, _like_prefix(old_key) + "/%"),
             ).fetchall()
+            moving_ids = {int(r["id"]) for r in rows}
+            if replace:
+                new_key = path_key(new_prefix)
+                for stale in conn.execute(
+                        "SELECT id FROM files WHERE drive_id = ? "
+                        "AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\')",
+                        (drive_id, new_key, _like_prefix(new_key) + "/%")).fetchall():
+                    if int(stale["id"]) not in moving_ids:
+                        conn.execute("DELETE FROM files WHERE id = ?", (stale["id"],))
             if not rows:
                 return 0
 
             # 옮길 대상 집합 밖에 목적지 키가 이미 있으면 중단한다(부분 이동 금지).
-            moving_ids = {int(r["id"]) for r in rows}
             plan: list[tuple[int, str, str]] = []
             for row in rows:
                 parts = [c for c in to_nfc(row["rel_path"]).split("/") if c]
@@ -494,6 +543,43 @@ class Store:
                 )
                 moved += 1
         return moved
+
+    def absorb_subtree(self, drive_id: str, old_rel: str, new_rel: str, *,
+                       taken: Callable[[str], bool] = lambda rel: False) -> None:
+        """합쳐서 없어진 폴더(old)의 **남은 기록**을 새 폴더(new) 밑으로 옮긴다.
+
+        디스크의 것은 하나씩 이미 옮겼고, 여기 남은 것은 폴더 자신과 파일 없이 기록만 있던
+        것이다. 폴더 자신은 새 자리의 기록을 대신하고, 나머지는 새 자리에 이미 기록이 있으면
+        (그 자리의 파일은 그 기록의 것이다) 양보하고 사라진다 — 기록만 남은 쪽이 실제 파일의
+        기준선을 덮으면, 그 파일이 '로컬에서 수정됨'으로 읽혀 원격을 덮는다. **기록이 없는 파일이
+        있어도 같다**(taken — 디스크에 있는가): 사람이 새로 만들어 아직 안 올린 파일이다.
+        """
+        old_prefix, new_prefix = to_nfc(old_rel).strip("/"), to_nfc(new_rel).strip("/")
+        old_key = path_key(old_prefix)
+        depth = len(old_prefix.split("/"))
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id, rel_path, rel_path_key, is_dir FROM files WHERE drive_id = ? "
+                "AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\') ORDER BY id",
+                (drive_id, old_key, _like_prefix(old_key) + "/%"),
+            ).fetchall()
+            for row in rows:
+                tail = to_nfc(row["rel_path"]).split("/")[depth:]
+                target = "/".join([new_prefix, *tail])
+                there = conn.execute(
+                    "SELECT id FROM files WHERE drive_id = ? AND rel_path_key = ?",
+                    (drive_id, path_key(target)),
+                ).fetchone()
+                if there is not None:
+                    loser = there["id"] if row["rel_path_key"] == old_key else row["id"]
+                    conn.execute("DELETE FROM files WHERE id = ?", (loser,))
+                    if loser == row["id"]:
+                        continue
+                elif not row["is_dir"] and taken(target):
+                    conn.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+                    continue
+                conn.execute("UPDATE files SET rel_path = ?, rel_path_key = ? WHERE id = ?",
+                             (target, path_key(target), row["id"]))
 
     def delete_subtree(self, drive_id: str, rel_path_key: str) -> int:
         """키 자신과 그 하위 레코드를 전부 지운다. 반환: 지운 건수.
@@ -628,6 +714,31 @@ class Store:
                 (now_iso(), to_nfc(rel_path), kind, local_copy_path),
             )
             return int(cur.lastrowid)
+
+    def move_conflicts(self, old_rel: str, new_rel: str, old_path: str, new_path: str) -> None:
+        """로컬에서 옮긴 것(old → new)과 함께, 아직 풀지 않은 충돌의 원래 자리와 사본 위치도 옮긴다.
+
+        사본은 폴더와 함께 옮겨 간다. 기록이 옛 자리를 가리키면 resolve 가 사본을 찾지 못해
+        사람이 무엇을 골라도 '둘 다 유지'로 끝난다."""
+        def _moved(value: str, old: str, new: str, sep: str) -> str:
+            parts, n = value.split(sep), len(old.split(sep))
+            hit = len(parts) >= n and path_key(sep.join(parts[:n])) == path_key(old)
+            return sep.join([new, *parts[n:]]) if hit else value
+
+        with self.transaction() as conn:
+            for row in list(self.iter_unresolved()):
+                rel = _moved(row["rel_path"], to_nfc(old_rel), to_nfc(new_rel), "/")
+                copy = row["local_copy_path"] and _moved(
+                    row["local_copy_path"], old_path, new_path, "\\")
+                if (rel, copy) != (row["rel_path"], row["local_copy_path"]):
+                    conn.execute("UPDATE conflicts SET rel_path = ?, local_copy_path = ? "
+                                 "WHERE id = ?", (rel, copy, row["id"]))
+
+    def set_conflict_path(self, conflict_id: int, rel_path: str) -> None:
+        """충돌의 원래 문서가 지금 있는 자리로 고쳐 적는다."""
+        with self.transaction() as conn:
+            conn.execute("UPDATE conflicts SET rel_path = ? WHERE id = ?",
+                         (to_nfc(rel_path), conflict_id))
 
     def get_conflict(self, conflict_id: int) -> dict | None:
         with self._lock:

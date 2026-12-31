@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..store.db import FileRecord, Store, now_iso
-from ..util.paths import ext_path
+from ..util.paths import ext_path, path_key, real_path
 
 __all__ = ["SyncJournal", "RecoveryReport", "recover", "sweep_tmp"]
 
@@ -128,6 +128,36 @@ def sweep_tmp(root: Path, *, logger: logging.Logger | None = None) -> int:
     return n
 
 
+def _finish_move(store: Store, drive_id: str, root: Path, rel: str, detail: dict) -> bool:
+    """디스크에서는 옮겼는데 기록하기 전에 끊긴 이동 — 기록을 마저 옮긴다.
+
+    그대로 두면 옛 자리는 '사라짐', 새 자리는 '이 PC 에서 새로 만든 것'으로 읽힌다. 다음 실행
+    전에 원격 이름이 또 바뀌면 같은 폴더를 새로 올려 둘이 됐다(2026-12-30 무작위 검사에서 재현).
+    """
+    to = str(detail.get("to") or "")
+    rec = store.get_by_path(drive_id, rel)
+    if not to or rec is None or rec.is_dir != bool(detail.get("is_dir")):
+        return False
+    old, new = ext_path(real_path(root, rel)), ext_path(real_path(root, to))
+    if os.path.lexists(old) or not os.path.lexists(new) or os.path.isdir(new) != rec.is_dir:
+        return False
+    if rec.is_dir:
+        store.move_subtree(drive_id, rel, to, replace=True)
+    else:
+        st = os.stat(new)
+        if (st.st_size, st.st_mtime_ns) != (rec.local_size, rec.local_mtime_ns):
+            return False                # 옮긴 그 파일인지 확인할 수 없다
+        store.move_record(drive_id, path_key(rel), to, replace=True)
+    store.move_conflicts(rel, to, str(real_path(root, rel)), str(real_path(root, to)))
+    moved = store.get_by_path(drive_id, to)
+    if moved is not None:
+        # 서버 이름도 새것으로. 옛 이름을 두면 그 이름을 물려받은 **다른 폴더**에 올린다
+        # (2026-12-30 무작위 검사에서 재현). 모르면 비운다 — 이 PC 의 이름으로 찾는다.
+        moved.server_name = detail.get("server_name") or None
+        store.upsert_file(moved)
+    return True
+
+
 def recover(store: Store, drive_id: str, root: Path, *,
             logger: logging.Logger | None = None) -> RecoveryReport:
     """미완료 저널 항목을 정리한다. **단일 인스턴스 잠금 안에서만 호출한다.**"""
@@ -159,10 +189,24 @@ def recover(store: Store, drive_id: str, root: Path, *,
                 store.add_conflict(rel or str(copy_path), "중단된 충돌 처리", str(copy_path))
                 known_copies.add(copy_path)
 
+        if op == "LOCAL_MOVE" and rel and _finish_move(store, drive_id, root, rel, detail):
+            store.journal_phase(int(item["entry_id"]), "failed", {"recovered": True, "op": op})
+            rep.closed += 1
+            continue
+
         if rel:
             status = ("pending_upload" if op in _UPLOAD_OPS
                       else "pending_download" if op in _DOWNLOAD_OPS else "error")
             rec = store.get_by_path(drive_id, rel)
+            was = str(item.get("file_id") or "")
+            if (op == "REMOTE_TRASH" and rec is not None and was and rec.file_id
+                    and rec.file_id != was):
+                # 그 사이 그 자리의 기록이 다른 항목의 것이 됐다(다시 init, 이름이 옮겨 옴).
+                # 경로만 보고 상태를 바꾸면, 이 PC 에 온 적 없는 폴더가 '여기 있던 것을 사용자가
+                # 지웠다'로 읽혀 원격 휴지통으로 간다(2026-12-30 검토에서 재현).
+                store.journal_phase(int(item["entry_id"]), "failed", {"recovered": True, "op": op})
+                rep.closed += 1
+                continue
             if rec is None:
                 rec = FileRecord(drive_id=drive_id, rel_path=rel,
                                  is_dir=bool(detail.get("is_dir")))

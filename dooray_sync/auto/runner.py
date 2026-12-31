@@ -797,8 +797,12 @@ def _update_delete_hold(st: AutoState, name: str, report: dict, now: _dt.datetim
     if count <= 0:
         entry.pop("delete_hold", None)
         return None
+    # ask: 건수가 임계 이하여도 물어야 하는 까닭이 있었다. **다음 차례의 임계는 바꾸지 않는다** — 그 까닭은
+    # 실행마다 다시 보거나 상태 DB 가 기억한다. 여기 '다음에도 물을 것'으로 적었더니, 목록을 한 번 못
+    # 읽은 것으로 평범한 삭제 한 건이 답할 때까지 남고 그 뒤의 삭제까지 전부 붙들렸다(2026-12-31 검토에서
+    # 재현).
     hold = {"count": count, "fp": str(info.get("deferred_fp") or ""),
-            "at": now.isoformat(timespec="seconds")}
+            "at": now.isoformat(timespec="seconds"), **({"ask": True} if info.get("ask") else {})}
     entry["delete_hold"] = hold
     if _said_no(st, name):
         # 지문을 모른 채 한 '아니오'였으면 지금 지문으로 굳힌다 — 다음부터는 목록으로 견준다.
@@ -968,18 +972,23 @@ def _settle_delete_holds(st: AutoState,
 def _print_delete_banner(st: AutoState, name: str, auto: dict) -> None:
     """임계를 넘은 삭제를 알리고 묻는다. 이미 '아니오'라고 한 목록이면 한 줄로 줄인다 —
     평시 주기(30분)마다 같은 질문을 다시 띄우면 다음 질문까지 안 읽게 된다."""
-    count, cap_n = (_delete_hold(st, name) or {}).get("count"), _batch_caps(auto)[0]
+    hold, cap_n = _delete_hold(st, name) or {}, _batch_caps(auto)[0]
+    count = hold.get("count")
     if _said_no(st, name):
         print(f"    {name}: 삭제 {count}건은 그대로 둡니다(아니오로 답한 목록) — "
               f"y 를 누르면 다시 보여 줍니다.")
         return
     print("    " + "-" * 62)
     if st.profile(name).get("deletes_no") == _ASK_AGAIN:
-        print(f"    {name}: 삭제 {count}건을 지우지 않았습니다 — 지난번에 끝까지 지우지 못했거나 "
-              "그 목록과 달라진 것이 있어 다시 묻습니다.")
+        print(f"    {name}: 삭제 {count}건을 지우지 않았습니다 — 지난번에 끝까지 지우지 못했거나, 그 "
+              "목록과 달라진 것이 있어 다시 묻습니다.")
     elif _refusing(st, name):
         print(f"    {name}: 삭제 {count}건을 지우지 않았습니다 — 전에 '아니오'라고 답한 폴더라 "
               "모두 묻습니다.")
+    elif hold.get("ask"):
+        print(f"    {name}: 삭제 {count}건을 지우지 않았습니다 — 뒤늦게 찾아냈거나, 두레이의 폴더를 읽지 "
+              "못해 아직 살아 있는지 모르거나, 그 폴더에 이 PC 가 받지 않은 파일이 있거나, 한꺼번에 "
+              "사라진 것의 일부라 묻습니다.")
     else:
         print(f"    {name}: 삭제 {count}건은 묻지 않고 지울 수 있는 양을 넘어 지우지 않았습니다.")
     print("      나머지 변경은 동기화했습니다.")
@@ -1265,8 +1274,10 @@ def _handle_delete_hold(st: AutoState, auto: dict, name: str, sh, ask, base: lis
     if result == sh.BULK_NOTHING:
         return False
     if result == sh.BULK_DECLINED and quit_ and _delete_hold(st, name):
-        # 사람이 답한 것은 알림 때가 아니라 방금 본 목록이다 — 그 사이 되살렸을 수 있다.
-        _delete_hold(st, name).update(fp="", count=info["total"])
+        # 사람이 답한 것은 알림 때가 아니라 방금 본 목록이다 — 그 사이 되살렸을 수 있다. 확인하지 못해
+        # 목록에 없던 것까지 센다. 답한 뒤의 실행은 그것도 함께 미뤄 세므로, 빼면 건수가 영영 맞지 않아
+        # 답한 것을 30분마다 다시 물었다(2026-12-31 검토에서 재현).
+        _delete_hold(st, name).update(fp="", count=info["total"] + info.get("aside", 0))
     if quit_:
         _note_no(st, name)
         # 보류가 없으면(마지막 묶음에서 못 지운 것만 남음) 대기 줄은 키를 보지 않는다.

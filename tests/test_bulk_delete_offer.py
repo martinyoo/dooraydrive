@@ -186,7 +186,8 @@ def test_wrong_fingerprint_runs_nothing(cli_env):
 def test_plan_change_between_preview_and_run_is_refused(cli_env):
     """미리보기 뒤에 삭제가 늘면(사람이 읽는 동안) 그 동의로는 실행하지 않는다."""
     run, drive, folder, tmp, _ = cli_env
-    run(report=tmp / "p.json", dry_run=True, allow_bulk_delete=True, unattended=True)
+    run(report=tmp / "p.json", dry_run=True, preview_asked=True, allow_bulk_delete=True,
+        unattended=True)
     fp = _rep(tmp / "p.json")["deletes"]["fp"]
     root = Path(tmp / "local")
     os.remove(ext_path(root / "keep0.txt"))                # 그 사이 한 건 더 사라짐
@@ -201,7 +202,8 @@ def test_remote_arrivals_inside_the_trashed_folder_are_refused(cli_env, change):
     """미리보기 뒤 원격 폴더 안으로 들어온 것 — 이 PC 에 담을 수 없는 이름, 옮겨 들어온
     폴더 — 은 폴더 삭제를 막지 않아 옛 동의로 함께 휴지통에 갔다(검토 재현). 이제 거부."""
     run, drive, folder, tmp, _ = cli_env
-    run(report=tmp / "p.json", dry_run=True, allow_bulk_delete=True, unattended=True)
+    run(report=tmp / "p.json", dry_run=True, preview_asked=True, allow_bulk_delete=True,
+        unattended=True)
     fp = _rep(tmp / "p.json")["deletes"]["fp"]
     if change == "unsyncable_file":
         drive.put("Report: final.docx", folder, b"MAC")
@@ -221,7 +223,8 @@ def test_hidden_remote_arrivals_inside_the_trashed_folder_are_refused(cli_env, n
     """이름이 겹쳐 가려지는 파일(대소문자만 다름)·제외 규칙에 걸린 파일도 폴더와 함께
     휴지통에 간다 — 뷰에 넣지 않을 뿐 관측은 남겨 지문을 바꾼다(재검토 재현)."""
     run, drive, folder, tmp, _ = cli_env
-    run(report=tmp / "p.json", dry_run=True, allow_bulk_delete=True, unattended=True)
+    run(report=tmp / "p.json", dry_run=True, preview_asked=True, allow_bulk_delete=True,
+        unattended=True)
     fp = _rep(tmp / "p.json")["deletes"]["fp"]
     drive.put(name, folder, b"HIDDEN")
     rc = run(report=tmp / "r.json", allow_bulk_delete=True, unattended=True,
@@ -234,7 +237,8 @@ def test_hidden_remote_arrivals_inside_the_trashed_folder_are_refused(cli_env, n
 def test_full_preview_counts_hidden_items_in_the_folder(cli_env, name):
     run, drive, folder, tmp, _ = cli_env
     drive.put(name, folder, b"HIDDEN")
-    run(report=tmp / "p.json", dry_run=True, allow_bulk_delete=True, unattended=True)
+    run(report=tmp / "p.json", dry_run=True, preview_asked=True, allow_bulk_delete=True,
+        unattended=True)
     assert _rep(tmp / "p.json")["deletes"]["extra_remote"] == 1
 
 
@@ -242,13 +246,15 @@ def test_preview_discloses_remote_items_the_pc_does_not_have(cli_env):
     """전체 순회 미리보기는 지울 원격 폴더 안의 '이 PC 에 없는 것'을 세어 보고한다."""
     run, drive, folder, tmp, _ = cli_env
     drive.put("Report: final.docx", folder, b"MAC")
-    run(report=tmp / "p.json", dry_run=True, allow_bulk_delete=True, unattended=True)
+    run(report=tmp / "p.json", dry_run=True, preview_asked=True, allow_bulk_delete=True,
+        unattended=True)
     assert _rep(tmp / "p.json")["deletes"]["extra_remote"] >= 1
 
 
 def test_matching_fingerprint_executes_the_seen_plan(cli_env):
     run, drive, folder, tmp, _ = cli_env
-    run(report=tmp / "p.json", dry_run=True, allow_bulk_delete=True, unattended=True)
+    run(report=tmp / "p.json", dry_run=True, preview_asked=True, allow_bulk_delete=True,
+        unattended=True)
     fp = _rep(tmp / "p.json")["deletes"]["fp"]
     rc = run(report=tmp / "r.json", allow_bulk_delete=True, unattended=True,
              expect_delete_fp=fp)

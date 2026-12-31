@@ -21,7 +21,11 @@
 """
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -37,6 +41,15 @@ from dooray_sync import config as cfg  # noqa: E402
 # 임시 폴더로 덮는다. conftest는 어떤 테스트 모듈보다 먼저 import되므로 여기가
 # 가장 이른 지점이다. (사용처: tests/test_gitlock_isolation.py)
 from tests import machine  # noqa: E402,F401
+
+
+# 격리의 바닥. 아래 픽스처는 monkeypatch 로 덮으므로, 테스트가 `monkeypatch.undo()` 를 부르면 **함께 풀려**
+# 그 뒤의 실행이 진짜 폴더로 간다(2026-12-31 실제로 일어났다 — %LOCALAPPDATA%\\dooray-sync\\b 에 로그가 생겼다).
+# 풀려도 여기로 떨어지게, 픽스처보다 먼저 프로세스의 환경변수를 임시 폴더로 바꿔 둔다.
+FLOOR = Path(tempfile.mkdtemp(prefix="dsync-tests-"))
+os.environ[cfg.ENV_CONFIG_DIR] = str(FLOOR / "cfg")
+os.environ[cfg.ENV_STATE_DIR] = str(FLOOR / "state")
+atexit.register(shutil.rmtree, FLOOR, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

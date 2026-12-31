@@ -53,3 +53,12 @@ def test_writing_a_notice_does_not_reach_the_real_state_dir(tmp_path):
     assert written.exists()
     for real in _real_roots():
         assert not _under(written, real)
+
+
+def test_undoing_the_isolation_does_not_reach_real_dirs(monkeypatch):
+    """`monkeypatch.undo()` 는 conftest 의 격리까지 함께 푼다. 그 뒤에 부른 실행이 진짜 상태 폴더에 로그를
+    남겼다(2026-12-31). 풀려도 conftest 가 깔아 둔 바닥(FLOOR)으로 떨어진다."""
+    monkeypatch.undo()
+    for real in _real_roots():
+        for p in (cfg.config_path(), state.state_path(), notify.notices_path(), cfg.state_dir("b")):
+            assert not _under(p, real), f"{p} 가 실제 사용자 폴더 {real} 안에 있다"

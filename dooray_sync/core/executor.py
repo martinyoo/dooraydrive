@@ -17,8 +17,9 @@ from __future__ import annotations
 import datetime as _dt
 import logging
 import os
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+import stat
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..api.client import DoorayApiError
@@ -32,6 +33,7 @@ from ..util.paths import (
     local_path,
     matches_any,
     path_key,
+    real_path,
     rel_posix,
     server_name_will_differ,
     to_nfc,
@@ -55,7 +57,8 @@ from .differ import (
     conflict_copy_name,
 )
 from .journal import SyncJournal
-from .planner import Plan
+from .planner import Plan, _in_any
+from .remote import RemoteEntry
 from .scanner import ALWAYS_EXCLUDE
 
 __all__ = ["SyncExecutor", "ExecReport", "LocalChangedDuringSync"]
@@ -66,6 +69,9 @@ log = logging.getLogger(__name__)
 # 파일'로 읽으면 원격에서 지워진 폴더를 몇 번 동의해도 영영 못 지운다(2026-12-30 재현).
 # 제외 규칙 전체로 넓히지 않는다 — ~$문서(열려 있음)·.git·사용자가 제외한 폴더는 사람 것이다.
 _FOLDER_LITTER = frozenset({"desktop.ini", "thumbs.db"})
+
+# 그 자리에 무엇을 놓는 동작 — 거기로 올 것(또는 그 상위 폴더)이 아직 옮겨 오지 못했으면 하지 않는다.
+_LANDS_HERE = frozenset({KIND_DOWNLOAD_NEW, KIND_DOWNLOAD_UPDATE, KIND_MKDIR_LOCAL, KIND_LOCAL_MOVE})
 
 
 class LocalChangedDuringSync(RuntimeError):
@@ -79,11 +85,33 @@ class ExecReport:
     protected: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[tuple[str, str]] = field(default_factory=list)
     renamed_by_server: list[tuple[str, str]] = field(default_factory=list)
+    # 올리려던 자리에 있던, 이 PC 가 모르는 원격 파일 — (file_id, 경로). 덮지 않고 넘긴 것이라 다음
+    # 실행이 그것을 보고 내용을 대조해야 한다(cli._left_behind 와 함께 적는다).
+    met: list[tuple[str, str]] = field(default_factory=list)
     bytes_up: int = 0
     bytes_down: int = 0
 
     def tick(self, kind: str) -> None:
         self.done[kind] = self.done.get(kind, 0) + 1
+
+
+def _plain_dir(path: Path | str) -> bool:
+    """진짜 폴더인가. 정션·심볼릭 링크는 아니다 — 그 안은 이 폴더의 것이 아니다."""
+    try:
+        st = os.lstat(ext_path(path))
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not (
+        getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _child(folder: Path, name: str) -> Path:
+    return Path(str(folder).rstrip("\\/") + "\\" + name)
+
+
+def _names(folder: Path) -> dict[str, str]:
+    """폴더 안의 비교 키 → 디스크 표기. 같은 이름이 다른 표기(NFD)로 있는 것까지 찾는다."""
+    return {path_key(n): n for n in os.listdir(ext_path(folder))}
 
 
 def _stat_or_none(path: Path | str) -> os.stat_result | None:
@@ -102,7 +130,11 @@ class SyncExecutor:
                  logger: logging.Logger | None = None,
                  now: Callable[[], _dt.datetime] | None = None,
                  local_snapshot: dict | None = None,
-                 local_unobserved: Sequence[str] = ()) -> None:
+                 local_unobserved: Sequence[str] = (),
+                 kept: Iterable[str] = (),
+                 remote_dirs: dict[str, RemoteEntry] | None = None,
+                 look_again: Callable[[str, str], str] | None = None,
+                 look_at_file: Callable[[RemoteEntry], str] | None = None) -> None:
         self.drive = drive
         self.store = store
         self.p = p
@@ -116,13 +148,31 @@ class SyncExecutor:
         self._now = now or _dt.datetime.now
         # 스캔 시점 로컬 스냅샷. 폴더 삭제 직전 하위 전체를 대조하는 데 쓴다.
         self.local_snapshot = local_snapshot or {}
+        # 디스크의 표기가 우리가 쓰는 표기(NFC)와 다른 이름이 하나라도 있는가. 없으면(대부분)
+        # 받을 때마다 폴더 목록을 뒤지지 않는다(_at — 자모가 다 풀린 이름만 확인한다).
+        self._odd_names = any(
+            e.disk_path and to_nfc(e.disk_path) != e.disk_path
+            for e in self.local_snapshot.values())
         # 스캔이 확인하지 못한 경로(키). 이 아래는 삭제 대상에서 제외한다(I1).
         self.local_unobserved = tuple(
             path_key(u) for u in (local_unobserved or ()) if u and u != "(루트)")
+        # 동기화 범위 밖으로 나가 이 PC 에 사본만 남은 자리(키). 사람이 치울 것이다.
+        self.kept = frozenset(kept)
+        self.remote_dirs = remote_dirs or {}            # 이번에 원격에서 본 폴더(키 → 항목)
+        # (폴더 id, 경로) → 지금 휴지통에 보내면 안 되는 까닭, 없으면 ''(RemoteCollector.changed_inside)
+        self.look_again, self.look_at_file = look_again, look_at_file
+        self._dirs_moved: list[tuple[str, str]] = []    # 이번에 옮긴 폴더 (옛 자리, 새 자리)
+        self._dirs_waiting: set[str] = set()            # 옮길 차례이거나 옮기지 못한 폴더
         self.folder_ids: dict[str, str] = {"": root_id}
+        # 이름이 바뀐 문서를 비켜 둔 충돌 — (충돌 번호, 그 문서가 원격에서 지금 있는 자리)
+        self._moved_conflicts: list[tuple[int, str]] = []
         self._index: dict[str, dict[str, RemoteFile]] = {}
         self._folded: dict[str, dict[str, RemoteFile]] = {}
         self.report = ExecReport()
+
+    def _at(self, rel: str) -> Path:
+        """그 항목의 디스크 경로 — 다른 표기로 이미 있으면 그것(util.paths.real_path)."""
+        return real_path(self.root, rel, listing=self._odd_names)
 
     # ------------------------------------------------------------------ 실행 루프
     def run(self, plan: Plan, *, on_progress: Callable[[object], None] | None = None) -> ExecReport:
@@ -141,18 +191,43 @@ class SyncExecutor:
             KIND_TOUCH_BASE: self.touch_base,
             KIND_FORGET: self.forget,
         }
+        stuck: set[str] = set()                 # 옮기지 못한 것이 갔어야 할 자리
+        self._dirs_moved = []
+        self._dirs_waiting = plan.late_dirs | {
+            a.key for a in plan.actions if a.kind == KIND_LOCAL_MOVE and a.is_dir}
         for action in plan.actions:
             fn = handlers.get(action.kind)
             if fn is None:
                 self.log.warning("알 수 없는 동작 — 건너뜁니다: %s", action.kind)
                 continue
+            to = path_key(action.new_rel_path) if action.new_rel_path else action.key
+            if stuck and action.kind in _LANDS_HERE and (to in stuck or _in_any(to, stuck)):
+                # 새 자리에 먼저 받으면 기록에 없는 폴더가 생긴다. 다음 실행이 그것을 이 PC 에서
+                # 만든 폴더로 읽어, 그 사이 웹에서 지운 폴더를 원격에 되살린다(2026-12-30 무작위
+                # 검사에서 재현). 파일이면 옛 이름의 것이 낡은 채로 남는다. 옮기고 나서 받는다
+                # (_left_behind 가 기억한다).
+                self.report.protected.append((
+                    action.rel_path, "옮기지 못한 것이 있어 다음 실행으로 미룹니다"))
+                continue
+            if action.kind == KIND_REMOTE_MOVE:
+                lands = self._lands_at(action)
+                if not lands:
+                    self.report.protected.append((
+                        action.rel_path, "옮겨 넣은 폴더의 이름이 웹에서 바뀌는 중입니다 — 그 폴더가 "
+                                         "정리되면 원격에서도 옮깁니다"))
+                    continue
+                action = replace(action, new_rel_path=lands)
             try:
                 fn(action)
+                if action.kind == KIND_LOCAL_MOVE and action.is_dir:
+                    self._dirs_moved.append((action.rel_path, action.new_rel_path))
+                    self._dirs_waiting.discard(action.key)
                 # 성공한 동작을 파일 로그에 남긴다. M1 push는 남겼는데 M2 executor는
                 # 남기지 않아, 실계정에서 일시 상태(예: '기준선 없음' 보호)가 지나간 뒤
                 # 사후 진단이 불가능했다(2026-08-07 spri2026 사건 — 미해결 항목 참조).
                 self.log.info("%s: %s", action.kind, action.rel_path)
             except LocalChangedDuringSync as exc:
+                self._note_stuck(action, stuck)
                 # 로컬을 지킨 것이므로 실패로 집계하지 않는다(종료코드에 영향 없음).
                 self.report.protected.append((action.rel_path, str(exc)))
                 self._mark(action.rel_path, action.is_dir, "pending_download", str(exc))
@@ -161,14 +236,59 @@ class SyncExecutor:
                 self.report.protected.append((action.rel_path, str(exc).splitlines()[0]))
                 self.log.warning("삭제 보류: %s", exc)
             except Exception as exc:  # noqa: BLE001 — 항목 단위 격리
+                self._note_stuck(action, stuck)
                 reason = f"{type(exc).__name__}: {exc}"
                 self.report.failures.append((action.rel_path, reason))
-                self._mark(action.rel_path, action.is_dir, "error", reason, action=action)
+                # 폴더 삭제의 실패는 'error' 로 두지 않는다 — 폴더에서 그 표시는 '로컬에 만든 적
+                # 없음'으로 읽혀 지운 폴더가 되살아난다(differ._decide_dir). 저널 복구가 남기는
+                # 것과 같은 표시를 써야 미리보기(복구를 하지 않는다)와 실행의 판정도 같다.
+                gone_dir = action.is_dir and action.kind == KIND_REMOTE_TRASH
+                self._mark(action.rel_path, action.is_dir,
+                           "pending_upload" if gone_dir else "error", reason, action=action)
                 self.log.error("실패 %s (%s): %s", action.rel_path, action.kind, reason)
                 self.log.debug("실패 상세 %s", action.rel_path, exc_info=True)
             if on_progress is not None:
                 on_progress(action)
+        for cid, lives_at in self._moved_conflicts:     # 이동이 다 끝난 뒤의 자리로
+            self.store.set_conflict_path(cid, lives_at)
         return self.report
+
+    def _lands_at(self, action) -> str:
+        """이 PC 에서 옮긴 파일이 **지금** 있는 자리. 원격에서 옮길 때가 아니면 빈 문자열.
+
+        옮겨 넣은 폴더의 이름이 웹에서 바뀌었으면 파일은 폴더를 따라 새 이름 아래에 있다. 옛
+        이름대로 원격에서 옮기면 떠난 이름의 폴더를 새로 만들어 거기 넣는다. 그렇다고 계획만 보고
+        새 이름으로 옮겨서도 안 된다 — 폴더가 막혀 못 옮겼으면 그 이름에 있는 것은 **다른 파일**이고,
+        그것의 기록에 이 문서의 id 가 붙어 다음 실행이 덮었다(2026-12-30 검토에서 재현)."""
+        rel = action.new_rel_path
+        for old, new in self._dirs_moved:
+            if _in_any(path_key(rel), {path_key(old)}):
+                rel = "/".join([new, *rel.split("/")[old.count("/") + 1:]])
+        key = path_key(rel)
+        if any(_in_any(k, self._dirs_waiting) for k in (key, path_key(action.new_rel_path))):
+            return ""
+        now = _stat_or_none(self._at(rel))
+        if rel == action.new_rel_path:
+            return rel if now is not None else ""       # 그 사이 사람이 또 옮겼다
+        entry = action.decision.local if action.decision else None
+        if (now is None or entry is None or key == action.key
+                or (now.st_size, now.st_mtime_ns) != (entry.size, entry.mtime_ns)
+                or self.store.get_by_path(self.drive_id, rel) is not None):
+            return ""
+        return rel
+
+    def _note_stuck(self, action, stuck: set[str]) -> None:
+        """옮기지 못한 폴더의 자리에 폴더가 이미 있으면, 그 안에 받을 것은 그대로 받는다(옛것은
+        이 도구가 치운다). 다만 거기 있는 것이 **밖으로 나간 것의 사본**이면 기다린다 — 사람이
+        그 폴더를 치우라고 안내받는데, 그 안에 받아 둔 동료의 새 파일까지 지운 것으로 읽혀
+        원격에서도 휴지통에 갔다(2026-12-30 검토에서 재현)."""
+        to = action.new_rel_path
+        if action.kind != KIND_LOCAL_MOVE or not to:
+            return
+        if (action.is_dir and path_key(to) not in self.kept
+                and os.path.lexists(ext_path(self._at(to)))):
+            return
+        stuck.add(path_key(to))
 
     # ------------------------------------------------------------------ 원격 폴더
     def _dir_index(self, parent_id: str) -> dict[str, RemoteFile]:
@@ -199,6 +319,17 @@ class SyncExecutor:
                 return folded[k]
         return None
 
+    def _idx_find_for(self, parent_id: str, rec: FileRecord | None, name: str) -> RemoteFile | None:
+        """기록의 서버 이름으로 먼저, 없으면 이 PC 의 이름으로 찾는다.
+
+        기록한 서버 이름은 낡을 수 있다 — 그 이름을 지금은 **다른 항목**이 쓰고 있으면 거기에
+        올리게 되거나 영영 막힌다. 그때는 이 PC 의 이름으로 있는 것만 본다(없으면 새로 만든다)."""
+        found = self._idx_find(parent_id, to_nfc(rec.server_name) if rec and rec.server_name else "",
+                               to_nfc(name))
+        if found is not None and rec is not None and rec.file_id and found.id != rec.file_id:
+            found = self._idx_find(parent_id, to_nfc(name))
+        return found
+
     def _idx_put(self, parent_id: str, rf: RemoteFile) -> None:
         name = to_nfc(rf.name)
         self._dir_index(parent_id)[name] = rf
@@ -216,8 +347,7 @@ class SyncExecutor:
         parent_rel, _, name = rel.rpartition("/")
         parent_id = self.ensure_remote_folder(parent_rel) if parent_rel else self.root_id
         rec = self.base.get(key)
-        lookup = to_nfc(rec.server_name) if (rec and rec.server_name) else ""
-        found = self._idx_find(parent_id, lookup, to_nfc(name))
+        found = self._idx_find_for(parent_id, rec, name)
 
         if found is not None and not found.is_dir:
             raise DoorayApiError(f"원격에 같은 이름의 파일이 있어 폴더를 만들 수 없습니다: {rel}")
@@ -235,6 +365,12 @@ class SyncExecutor:
                 self._folded[fid] = {}
 
         self.folder_ids[key] = fid
+        # 이름이 바뀌어 이 자리로 온 폴더인데 이 PC 에서는 아직 옛 이름이면 적지 않는다. 한 id 를
+        # 두 기록이 가지면 '이미 옮겼다'로 읽혀, 옛 이름의 폴더가 영영 남는다.
+        twin = self.store.get_by_file_id(fid)
+        if (twin is not None and path_key(twin.rel_path) != key
+                and _plain_dir(self._at(twin.rel_path))):
+            return fid
         self._save(FileRecord(
             drive_id=self.drive_id, rel_path=rel, file_id=fid, parent_id=parent_id,
             server_name=server_name, is_dir=True, sync_status="synced",
@@ -252,20 +388,51 @@ class SyncExecutor:
 
     def mkdir_local(self, action) -> None:
         r = action.decision.remote if action.decision else None
-        dest = local_path(self.root, action.rel_path)
+        dest = self._at(action.rel_path)
+        self._check_parents(action.rel_path, dest)
         entry = self.journal.begin(action.kind, action.rel_path, detail={"is_dir": True})
         self.journal.phase(entry, "started")
         os.makedirs(ext_path(dest), exist_ok=True)
-        rec = FileRecord(
-            drive_id=self.drive_id, rel_path=action.rel_path,
+        rec = self._dir_record(action.rel_path, r)
+        self.journal.commit(entry, lambda: self._save(rec))
+        self.report.tick(action.kind)
+
+    def _dir_record(self, rel: str, r: RemoteEntry | None) -> FileRecord:
+        return FileRecord(
+            drive_id=self.drive_id, rel_path=rel,
             file_id=(r.file_id if r else None), parent_id=(r.parent_id if r else None),
             server_name=(r.server_name if r else None), is_dir=True,
             remote_revision=(r.revision if r else None),
             remote_version=(r.version if r else None),
             sync_status="synced", last_synced_at=now_iso(),
         )
-        self.journal.commit(entry, lambda: self._save(rec))
-        self.report.tick(action.kind)
+
+    @staticmethod
+    def _check_parents(rel: str, dest: Path) -> None:
+        """담을 폴더의 이름을 이 PC 의 파일이 쓰고 있으면 그만둔다 — 두면 실행마다 실패로 끝난다."""
+        up = dest.parent
+        while not os.path.lexists(ext_path(up)) and up != up.parent:
+            up = up.parent
+        if not os.path.isdir(ext_path(up)):
+            raise LocalChangedDuringSync(
+                f"이것을 담을 폴더의 이름을 이 PC 의 파일이 쓰고 있습니다 — 그 파일을 다른 이름으로 "
+                f"바꾸면 받습니다: {rel}")
+
+    def _make_parents(self, rel: str, dest: Path) -> None:
+        """rel 을 담을 폴더를 만든다. 원격에서 본 폴더면 **기록도 남긴다.** 폴더를 만드는 차례가 이번에 없을
+        수 있다(그 이름을 쓰던 파일이 자기 안으로 옮겨 가는 경우 등). 기록 없이 두면 다음 실행이 '이 PC 에
+        새로 생긴 폴더'로 읽어, 그 사이 웹에서 이름이 바뀐 폴더를 옛 이름으로 되살린다(2026-12-31 무작위
+        검사에서 재현)."""
+        made, up = [], rel.rpartition("/")[0]
+        while up and not os.path.lexists(ext_path(self._at(up))):
+            made.append(up)
+            up = up.rpartition("/")[0]
+        os.makedirs(ext_path(dest.parent), exist_ok=True)
+        for up in reversed(made):
+            r = self.remote_dirs.get(path_key(up))
+            if (r is not None and self.store.get_by_file_id(r.file_id) is None
+                    and self.store.get_by_path(self.drive_id, up) is None):
+                self._save(self._dir_record(up, r))
 
     def upload(self, action) -> None:
         d = action.decision
@@ -276,11 +443,10 @@ class SyncExecutor:
         rel = action.rel_path
         parent_rel, _, name = rel.rpartition("/")
         parent_id = self.ensure_remote_folder(parent_rel) if parent_rel else self.root_id
-        src = Path(entry_local.disk_path) if entry_local.disk_path else local_path(self.root, rel)
+        src = Path(entry_local.disk_path) if entry_local.disk_path else self._at(rel)
 
         rec = self.base.get(action.key)
-        lookup = to_nfc(rec.server_name) if (rec and rec.server_name) else ""
-        found = self._idx_find(parent_id, lookup, to_nfc(name))
+        found = self._idx_find_for(parent_id, rec, name)
         if found is not None and found.is_dir:
             raise DoorayApiError(f"원격에 같은 이름의 폴더가 있어 업로드할 수 없습니다: {rel}")
 
@@ -292,6 +458,7 @@ class SyncExecutor:
             self.report.protected.append((
                 rel, "원격에 같은 이름의 파일이 이미 있습니다 — 덮어쓰지 않았습니다"
                      " (다음 동기화에서 내용을 대조합니다)"))
+            self.report.met.append((found.id, rel))
             self._mark(rel, False, "pending_upload",
                        "원격에 같은 이름이 존재 — 내용 대조 필요")
             return
@@ -299,6 +466,7 @@ class SyncExecutor:
                 and known_id and found.id != known_id):
             self.report.protected.append((
                 rel, "원격 파일이 우리가 아는 것과 다릅니다(id 불일치) — 덮어쓰지 않았습니다"))
+            self.report.met.append((found.id, rel))
             self._mark(rel, False, "pending_upload", "원격 파일 id 불일치 — 대조 필요")
             return
         # 두 PC 경합 방어(M3, 설계 §6.3): 기준선보다 원격 version이 이미 앞서 있으면
@@ -422,24 +590,33 @@ class SyncExecutor:
             raise RuntimeError("받을 원격 항목 정보가 없습니다")
 
         rel = dest_rel or action.rel_path
-        dest = local_path(self.root, rel)
         scanned = None if expect_absent else (d.local if d else None)
+        # 디스크의 이름은 매번 디스크에 묻는다(스캔 때 없었다고 믿지 않는다) — 도는 사이에 다른 표기의
+        # 파일이 들어올 수 있다. 두 표기가 나란히 있으면 스캔이 읽은 쪽이 기록의 그 파일이다. 다른
+        # 쪽에 받으면 다음 실행이 안 바뀐 쪽을 '고친 것'으로 읽어 팀의 최신본을 덮는다.
+        dest = (Path(scanned.disk_path)
+                if scanned is not None and scanned.disk_path and scanned.rel_path_key == path_key(rel)
+                else self._at(rel))
 
         # C2 1차: 계획 시점과 지금이 다르면 이 항목은 건너뛴다.
         st = _stat_or_none(dest)
+        if expect_absent and st is not None:
+            raise LocalChangedDuringSync(f"비켜 둔 자리에 같은 이름의 파일이 또 있습니다 — "
+                                         f"덮지 않았습니다: {rel}")
         if scanned is not None:
             if st is None:
                 self.log.info("계획 후 로컬 파일이 사라짐 — 신규로 받습니다: %s", rel)
             elif st.st_mtime_ns != scanned.mtime_ns or st.st_size != scanned.size:
                 raise LocalChangedDuringSync(f"다운로드 직전 로컬이 변경됨: {rel}")
-        elif st is not None and not expect_absent:
+        elif st is not None:
             raise LocalChangedDuringSync(f"계획에 없던 로컬 파일이 생겼습니다: {rel}")
+        self._check_parents(rel, dest)
 
         expect = (st.st_mtime_ns, st.st_size) if st is not None else None
 
         def _guard(_dest: Path = dest, _rel: str = rel, _expect=expect) -> None:
             # C2 본검사: os.replace 직전. 전송에 걸린 시간 동안 사용자가 저장했을 수 있다.
-            now = _stat_or_none(_dest)
+            now = _stat_or_none(_dest if _expect is not None else self._at(_rel))
             if _expect is None:
                 if now is not None:
                     raise LocalChangedDuringSync(f"전송 중 로컬에 파일이 생성됨: {_rel}")
@@ -452,7 +629,7 @@ class SyncExecutor:
         jid = self.journal.begin(action.kind, rel, file_id=r.file_id,
                                  detail={"remote_version": r.version, "size": r.size})
         self.journal.phase(jid, "started")
-        os.makedirs(ext_path(dest.parent), exist_ok=True)
+        self._make_parents(rel, dest)
 
         def _note_tmp(tmp: Path, _jid: int = jid) -> None:
             # 복구가 지울 대상을 알 수 있도록 임시파일 경로를 저널에 남긴다.
@@ -493,15 +670,18 @@ class SyncExecutor:
         d = action.decision
         entry_local = d.local if d else None
         r = d.remote if d else None
-        if entry_local is None or r is None:
+        # 원격에서 다른 항목이 이 이름으로 옮겨 오는 경우 — 비켜 두기만 한다. 받을 것은 뒤이은
+        # 이동이 가져온다(differ._clear_target).
+        aside = bool(d is not None and d.clears and r is None)
+        if entry_local is None or (r is None and not aside):
             raise RuntimeError("충돌 처리에 필요한 정보가 없습니다")
 
         rel = action.rel_path
-        src = Path(entry_local.disk_path) if entry_local.disk_path else local_path(self.root, rel)
+        src = Path(entry_local.disk_path) if entry_local.disk_path else self._at(rel)
         copy_rel = self._free_conflict_rel(rel)
-        copy_path = local_path(self.root, copy_rel)
+        copy_path = self._at(copy_rel)
 
-        jid = self.journal.begin(KIND_CONFLICT, rel, file_id=r.file_id,
+        jid = self.journal.begin(KIND_CONFLICT, rel, file_id=(r.file_id if r else None),
                                  detail={"conflict_copy": str(copy_path)})
         self.journal.phase(jid, "started")
 
@@ -515,12 +695,28 @@ class SyncExecutor:
         os.replace(ext_path(src), ext_path(copy_path))
         self.journal.phase(jid, "transferred", {"conflict_copy": str(copy_path)})
 
-        # 2) 기록
-        self.store.add_conflict(rel, "both_modified", str(copy_path))
+        # 2) 기록. 비켜 둔 것이면 이 자리는 이제 **다른 문서**의 것이다 — 그 이름으로 적으면
+        # resolve 의 '로컬'이 남의 문서를 덮는다. 문서가 옮겨 간 자리로 적고(이동이 끝난 뒤에),
+        # 원격에서 지워졌으면 고를 상대가 없으니 적지 않는다. 사본은 새 파일로 올라간다.
+        # 옮겨 간 문서를 먼저 받아 두고, 이 자리의 새 문서와 부딪힌 것을 나중에 푸는 경우도 같다.
+        was = self.store.get_by_path(self.drive_id, rel)
+        ours = was.file_id if was is not None and not was.is_dir else None
+        lives_at = d.lives_at
+        if not aside and ours and ours != r.file_id:
+            lives_at = next((x.rel_path for x in self.store.iter_files(self.drive_id)
+                             if x.file_id == ours and path_key(x.rel_path) != action.key), "")
+        if lives_at or not aside:
+            cid = self.store.add_conflict(rel, "both_modified", str(copy_path))
+            if lives_at:
+                self._moved_conflicts.append((cid, lives_at))
         self.report.conflicts.append((rel, str(copy_path)))
 
         # 3) 원격 수신 — 원래 경로는 비어 있다
-        self.download(action, expect_absent=True, count=False)
+        if aside:
+            self.store.delete_by_key(self.drive_id, action.key)     # 원격에서 지워진 것의 기록
+            self.base.pop(action.key, None)
+        else:
+            self.download(action, expect_absent=True, count=False)
 
         # 4) 사본 업로드(기본 on). 실패해도 로컬 사본은 그대로 남는다.
         copy_stat = _stat_or_none(copy_path)
@@ -542,7 +738,8 @@ class SyncExecutor:
             error_msg="충돌 사본 — 원격에 올릴 대상",
         )
         self._save(copy_rec)
-        if self.p.upload_conflict_copy:
+        # 비켜 둔 것은 다음 실행이 올린다 — 지금은 그 폴더의 기록이 아직 옮겨지기 전이다.
+        if self.p.upload_conflict_copy and not aside:
             try:
                 self._upload_conflict_copy(copy_rel, copy_path, copy_md5)
             except Exception as exc:  # noqa: BLE001 — 사본 업로드 실패는 유실이 아니다
@@ -585,40 +782,77 @@ class SyncExecutor:
     def _free_conflict_rel(self, rel: str) -> str:
         """비어 있는 충돌 사본 경로를 고른다. 같은 분에 두 번 나면 뒤에 번호를 붙인다."""
         cand = conflict_copy_name(rel, self._now())
-        if _stat_or_none(local_path(self.root, cand)) is None:
+        if _stat_or_none(self._at(cand)) is None:
             return cand
         head, _, name = cand.rpartition("/")
         stem, dot, ext = name.rpartition(".")
         for i in range(2, 100):
             nm = (f"{stem} ({i}){dot}{ext}" if dot else f"{name} ({i})")
             alt = f"{head}/{nm}" if head else nm
-            if _stat_or_none(local_path(self.root, alt)) is None:
+            if _stat_or_none(self._at(alt)) is None:
                 return alt
         raise RuntimeError(f"충돌 사본 이름을 만들지 못했습니다: {rel}")
 
     def local_move(self, action) -> None:
-        """결정표 12: 원격 이동/개명을 로컬에 반영."""
+        """결정표 12: 원격 이동/개명을 로컬에 반영.
+
+        그 자리에 이미 무엇이 있으면 덮지 않는다. 폴더 자리에 옛 폴더가 남아 있고 그 원격이
+        지워진 것이 확인됐으면(Decision.merge) 겹치는 것이 하나도 없을 때만 합친다 — 하나라도
+        겹치면 아무것도 옮기지 않는다. 반쯤 옮긴 폴더 두 개가 사람의 답을 기다리는 것보다,
+        둘 다 그대로인 편이 낫다.
+        """
         d = action.decision
         entry_local = d.local if d else None
         r = d.remote if d else None
         if entry_local is None or r is None:
             raise RuntimeError("이동에 필요한 정보가 없습니다")
 
-        src = Path(entry_local.disk_path) if entry_local.disk_path else local_path(self.root, action.rel_path)
-        dest = local_path(self.root, r.rel_path)
-        if _stat_or_none(dest) is not None:
+        there = self.store.get_by_path(self.drive_id, action.rel_path)
+        if d.base is not None and (there is None or there.file_id != d.base.file_id):
+            # 앞의 이동이 이 자리를 바꿨다. 여기 있는 것은 옮기려던 그 항목이 아니다.
             raise LocalChangedDuringSync(
-                f"이동 대상 경로에 이미 파일이 있습니다 — 옮기지 않았습니다: {r.rel_path}")
+                f"옮기려던 것이 이 자리에 없습니다 — 다음 실행에서 다시 봅니다: {action.rel_path}")
 
+        src = Path(entry_local.disk_path) if entry_local.disk_path else self._at(action.rel_path)
+        dest_rel = action.new_rel_path or r.rel_path
+        dest = self._at(dest_rel)
+        merging = False
+        if os.path.lexists(ext_path(dest)):
+            merging = bool(d.merge and _plain_dir(src) and _plain_dir(dest))
+            clash = (self._merge_clashes(src, dest, action.rel_path, dest_rel, d.distinct)
+                     if merging else [""])
+            if clash:
+                more = f" (겹치는 것 {len(clash)}건: {clash[0]} 등)" if merging else ""
+                raise LocalChangedDuringSync(
+                    f"옮겨 갈 자리에 다른 항목이 있습니다 — 그것이 정리되면 옮깁니다. 그때까지 "
+                    f"이 항목의 수정도 올리지 않습니다: {dest_rel}{more}")
+
+        self._check_parents(dest_rel, dest)
         jid = self.journal.begin(KIND_LOCAL_MOVE, action.rel_path, file_id=r.file_id,
-                                 detail={"to": r.rel_path, "is_dir": r.is_dir})
+                                 detail={"to": dest_rel, "is_dir": r.is_dir,
+                                         "server_name": r.server_name})
         self.journal.phase(jid, "started")
-        os.makedirs(ext_path(dest.parent), exist_ok=True)
-        os.replace(ext_path(src), ext_path(dest))
-        self.journal.phase(jid, "transferred", {"to": r.rel_path})
+        if merging:
+            failed = self._merge_dirs(src, dest, action.rel_path, dest_rel)
+            if failed:
+                # 옮긴 것은 기록까지 끝났고, 남은 것은 옛 폴더에 그대로 있다 — 다음 실행이 잇는다.
+                self.journal.fail(jid, f"{len(failed)}건을 옮기지 못함: {failed[0]}")
+                raise next((e for e in failed if not isinstance(e, LocalChangedDuringSync)),
+                           failed[0])
+        else:
+            self._make_parents(dest_rel, dest)
+            try:
+                os.rename(ext_path(src), ext_path(dest))    # Windows 의 rename 은 덮지 않는다
+            except FileExistsError as exc:
+                self.journal.fail(jid, str(exc))
+                raise LocalChangedDuringSync(
+                    f"옮겨 갈 자리에 방금 파일이 생겼습니다 — 옮기지 않았습니다: {dest_rel}") from exc
+        self.journal.phase(jid, "transferred", {"to": dest_rel})
 
         old_key = action.key
-        rec = self.base.get(old_key)
+        # 상위 폴더가 이 실행에서 먼저 옮겨졌으면 self.base 는 옛 자리에 적혀 있다. 기록 없이
+        # 옮기면 지금 내용이 기준선이 되어, 사람이 고친 것을 '이미 올린 것'으로 적는다.
+        rec = there or self.base.get(old_key)
         fresh = _stat_or_none(dest)
 
         # 이동은 **파일을 옮길 뿐 내용을 받아오지 않는다.** 원격 내용까지 바뀐 경우
@@ -642,14 +876,20 @@ class SyncExecutor:
             if r.is_dir:
                 # 폴더는 하위 레코드 경로까지 같은 트랜잭션에서 옮긴다 — 남겨 두면
                 # 다음 스캔에서 하위 전체가 '삭제 + 신규'로 보인다.
-                self.store.move_subtree(self.drive_id, action.rel_path, r.rel_path)
+                # 그 자리의 옛 폴더가 파일 없이 기록만 남긴 것은 대신한다(디스크는 위에서 확인).
+                if merging:
+                    self.store.absorb_subtree(self.drive_id, action.rel_path, dest_rel,
+                                              taken=self._exists)
+                else:
+                    self.store.move_subtree(self.drive_id, action.rel_path, dest_rel, replace=True)
             else:
                 try:
-                    self.store.move_record(self.drive_id, old_key, r.rel_path)
+                    self.store.move_record(self.drive_id, old_key, dest_rel, replace=True)
                 except KeyError:
                     pass        # base에 없던 항목 — 아래 upsert가 만든다
+            self._move_conflicts(action.rel_path, dest_rel, dest)
             self.store.upsert_file(FileRecord(
-                drive_id=self.drive_id, rel_path=r.rel_path, file_id=r.file_id or None,
+                drive_id=self.drive_id, rel_path=dest_rel, file_id=r.file_id or None,
                 parent_id=r.parent_id or None, server_name=r.server_name or None,
                 is_dir=r.is_dir,
                 local_mtime_ns=(rec.local_mtime_ns if keep_old_baseline
@@ -663,18 +903,119 @@ class SyncExecutor:
                 remote_md5=((rec.remote_md5 if content_pending else r.md5)
                             or (rec.remote_md5 if rec else None)),
                 remote_size=(rec.remote_size if content_pending else r.size),
-                sync_status="pending_download" if content_pending else "synced",
-                error_msg=("이동은 반영됨 — 원격 내용 수신 대기" if content_pending else None),
+                # 임시 이름에 비켜 둔 채로 멈추면 다음 실행이 반드시 다시 봐야 한다.
+                sync_status="pending_download" if content_pending or d.parks else "synced",
+                error_msg=("이동은 반영됨 — 원격 내용 수신 대기" if content_pending
+                           else f"이름이 서로 바뀌어 잠시 비켜 둠 — {r.rel_path}(으)로 옮길 차례"
+                           if d.parks else None),
                 last_synced_at=now_iso(),
             ))
 
-        self.journal.commit(jid, _apply)
+        try:
+            self.journal.commit(jid, _apply)
+        except Exception as exc:
+            # 디스크만 옮겨지고 기록이 옛 자리에 남으면, 뒤따르는 이동이 그 기록을 다른 것의 것으로
+            # 바꾸고 임시 이름의 폴더가 새 폴더로 올라간다. 제자리에 돌려놓는다. 돌려놓지 못하면
+            # 저널을 열어 둔다 — 다음 실행이 마저 옮긴다(journal._finish_move).
+            if not merging:
+                os.rename(ext_path(dest), ext_path(src))
+                self.journal.fail(jid, f"기록 실패 — 되돌림: {exc}")
+            raise
         # 메모리 base도 새 경로로 옮긴다 — 같은 실행의 뒤 항목이 옛 키를 보면 안 된다.
         self.base.pop(old_key, None)
-        moved_rec = self.store.get_by_path(self.drive_id, r.rel_path)
+        moved_rec = self.store.get_by_path(self.drive_id, dest_rel)
         if moved_rec is not None:
-            self.base[r.rel_path_key] = moved_rec
-        self.report.tick(KIND_LOCAL_MOVE)
+            self.base[path_key(dest_rel)] = moved_rec
+        if not d.parks:                     # 비켜 두는 것은 같은 이동의 절반이다 — 한 번만 센다
+            self.report.tick(KIND_LOCAL_MOVE)
+
+    def _move_conflicts(self, old_rel: str, new_rel: str, new_path: Path) -> None:
+        self.store.move_conflicts(old_rel, new_rel, str(local_path(self.root, old_rel)),
+                                  str(new_path))
+
+    def _merge_clashes(self, src: Path, dest: Path, src_rel: str, dest_rel: str,
+                       distinct: frozenset[str]) -> list[str]:
+        """두 폴더를 합칠 때 겹치는 것의 이름. 폴더끼리는 겹침이 아니라 안을 본다 — 다만 갈 자리의
+        것이 원격에 **따로 살아 있는** 폴더면(distinct) 이름만 같은 남의 폴더다. 합치면 올린 적 없는
+        이 PC 의 파일이 그 폴더의 것으로 올라간다."""
+        def _id(rel: str) -> str:
+            rec = self.store.get_by_path(self.drive_id, rel)
+            return (rec.file_id or "") if rec is not None else ""
+
+        out: list[str] = []
+        there = _names(dest)
+        for name in sorted(os.listdir(ext_path(src))):
+            s, t = _child(src, name), _child(dest, there.get(path_key(name), name))
+            if not os.path.lexists(ext_path(t)):
+                continue
+            s_rel, t_rel = f"{src_rel}/{to_nfc(name)}", f"{dest_rel}/{to_nfc(name)}"
+            if _plain_dir(s) and _plain_dir(t):
+                if _id(t_rel) in distinct and _id(t_rel) != _id(s_rel):
+                    out.append(name)
+                else:
+                    out += [f"{name}/{x}" for x in
+                            self._merge_clashes(s, t, s_rel, t_rel, distinct)]
+            elif name.lower() not in _FOLDER_LITTER:
+                out.append(name)
+        return out
+
+    def _merge_dirs(self, src: Path, dest: Path, src_rel: str, dest_rel: str) -> list[Exception]:
+        """src 의 것을 dest 로 하나씩 옮기고 빈 src 를 없앤다. 옮기지 못한 것의 사유를 돌려준다.
+
+        하나마다 디스크와 기록을 함께 끝낸다 — 중간에 멈춰도 양쪽 폴더의 기록이 디스크와
+        맞고, 다음 실행이 남은 것부터 잇는다. 덮는 일은 없다(rename 은 있는 것을 덮지 않는다).
+        """
+        failed: list[Exception] = []
+        there = _names(dest)
+        for name in sorted(os.listdir(ext_path(src))):
+            s, t = _child(src, name), _child(dest, there.get(path_key(name), name))
+            s_rel, t_rel = f"{src_rel}/{to_nfc(name)}", f"{dest_rel}/{to_nfc(name)}"
+            if os.path.lexists(ext_path(t)):
+                if _plain_dir(s) and _plain_dir(t):
+                    failed += self._merge_dirs(s, t, s_rel, t_rel)
+                elif name.lower() not in _FOLDER_LITTER:
+                    failed.append(LocalChangedDuringSync(f"방금 같은 이름이 생겼습니다: {t_rel}"))
+                continue
+            jid = self.journal.begin(KIND_LOCAL_MOVE, s_rel,
+                                     detail={"to": t_rel, "is_dir": _plain_dir(s)})
+            self.journal.phase(jid, "started")
+            try:
+                os.rename(ext_path(s), ext_path(t))
+            except OSError as exc:
+                self.journal.fail(jid, str(exc))
+                failed.append(exc)
+                continue
+            self.journal.phase(jid, "transferred", {"to": t_rel})
+
+            def _apply(a: str = s_rel, b: str = t_rel, to: Path = t) -> None:
+                self.store.move_subtree(self.drive_id, a, b, replace=True)
+                self._move_conflicts(a, b, to)
+
+            try:
+                self.journal.commit(jid, _apply)
+            except Exception as exc:
+                os.rename(ext_path(t), ext_path(s))
+                self.journal.fail(jid, f"기록 실패 — 되돌림: {exc}")
+                raise
+        if failed:
+            return failed
+        left = os.listdir(ext_path(src))
+        try:
+            if not left:
+                # 아이콘을 바꾼 폴더에는 읽기 전용 표시가 있어 빈 채로도 지워지지 않는다.
+                os.chmod(ext_path(src), stat.S_IWRITE)
+                os.rmdir(ext_path(src))
+            elif all(n.lower() in _FOLDER_LITTER for n in left):
+                send_to_trash(src)
+            else:
+                return [LocalChangedDuringSync(f"옮기는 동안 새 파일이 생겼습니다: {src_rel}")]
+        except (OSError, TrashUnavailable) as exc:
+            return [exc]
+        self.store.absorb_subtree(self.drive_id, src_rel, dest_rel, taken=self._exists)
+        return []
+
+    def _exists(self, rel: str) -> bool:
+        return os.path.lexists(ext_path(self._at(rel)))
 
     def remote_move(self, action) -> None:
         """결정표 11: 로컬 이동/개명을 원격에 반영."""
@@ -734,7 +1075,15 @@ class SyncExecutor:
             self.base[path_key(new_rel)] = moved_rec
         self.report.tick(KIND_REMOTE_MOVE)
 
-    def _verify_unchanged_before_trash(self, action) -> None:
+    def _trash_target(self, action) -> Path:
+        """지울 것의 디스크 경로. 스캔이 본 그 이름이 아직 있으면 그것이다."""
+        entry = action.decision.local if action.decision else None
+        seen = getattr(entry, "disk_path", "")
+        if seen and entry.rel_path_key == action.key and os.path.lexists(ext_path(seen)):
+            return Path(seen)
+        return self._at(action.rel_path)
+
+    def _verify_unchanged_before_trash(self, action, target: Path) -> None:
         """삭제 직전 재-stat (C2의 삭제판).
 
         삭제는 계획의 **맨 마지막**에 실행된다(planner._ORDER). 그 앞의 대용량 전송이
@@ -746,8 +1095,6 @@ class SyncExecutor:
         새로 생겼거나(사용자가 방금 만든 것), 스캔 이후 수정된 파일이 하나라도 있으면
         그 폴더는 통째로 건드리지 않는다.
         """
-        target = local_path(self.root, action.rel_path)
-
         # 스캔이 이 경로를 확인하지 못했다면 삭제 판단의 근거가 없다(I1). walk가 같은
         # 실패를 재현해 주기를 기대하지 않는 독립 방어선이다.
         if self.local_unobserved:
@@ -768,6 +1115,9 @@ class SyncExecutor:
                 raise LocalChangedDuringSync(
                     f"삭제 직전 상태를 읽지 못해 지우지 않았습니다: {action.rel_path} ({exc})"
                 ) from exc
+            if stat.S_ISDIR(st.st_mode):
+                raise LocalChangedDuringSync(
+                    f"지우려던 것은 파일인데 폴더가 있습니다 — 지우지 않았습니다: {action.rel_path}")
             if scanned is None or scanned.mtime_ns is None or scanned.size is None:
                 raise LocalChangedDuringSync(
                     f"삭제 직전 상태를 확인할 수 없어 지우지 않았습니다: {action.rel_path}")
@@ -786,6 +1136,9 @@ class SyncExecutor:
                 f"{getattr(exc, 'filename', action.rel_path)} ({exc})")
 
         if not os.path.isdir(ext_path(target)):
+            if os.path.lexists(ext_path(target)):
+                raise LocalChangedDuringSync(
+                    f"지우려던 것은 폴더인데 파일이 있습니다 — 지우지 않았습니다: {action.rel_path}")
             return                          # 폴더가 이미 없다
 
         for dirpath, _dirnames, filenames in os.walk(ext_path(target), onerror=_walk_failed):
@@ -811,8 +1164,14 @@ class SyncExecutor:
 
     def local_trash(self, action) -> None:
         """원격에서 지워진 것을 로컬 휴지통으로. 영구삭제는 하지 않는다(I5)."""
-        target = local_path(self.root, action.rel_path)
-        self._verify_unchanged_before_trash(action)
+        target = self._trash_target(action)
+        want = action.decision.base if action.decision else None
+        now = self.store.get_by_path(self.drive_id, action.rel_path)
+        if (want is not None and now is not None and want.file_id and now.file_id
+                and want.file_id != now.file_id):
+            raise LocalChangedDuringSync(
+                f"그 사이 다른 항목이 이 자리로 옮겨 왔습니다 — 지우지 않았습니다: {action.rel_path}")
+        self._verify_unchanged_before_trash(action, target)
         jid = self.journal.begin(KIND_LOCAL_TRASH, action.rel_path,
                                  detail={"is_dir": action.is_dir})
         self.journal.phase(jid, "started")
@@ -839,6 +1198,19 @@ class SyncExecutor:
             self.store.delete_by_key(self.drive_id, action.key)
             self.base.pop(action.key, None)
             return
+        r = action.decision.remote if action.decision else None
+        if r is not None and r.file_id and r.file_id != rec.file_id:
+            raise LocalChangedDuringSync(
+                f"원격의 이 자리에는 다른 항목이 있습니다 — 휴지통에 보내지 않습니다: {action.rel_path}")
+        why = ""
+        if action.is_dir and self.look_again is not None:
+            why = self.look_again(rec.file_id, action.rel_path)
+        elif not action.is_dir and self.look_at_file is not None and r is not None:
+            # 이번 소식으로 본 것에는 담은 폴더의 id 가 없다 — 비우고 견주면 동료가 옮긴 것을 놓친다.
+            why = self.look_at_file(r if r.parent_id else replace(r, parent_id=rec.parent_id or ""))
+        if why:
+            raise LocalChangedDuringSync(
+                f"{why} — 지우지 않았습니다. 다음 실행에서 다시 봅니다: {action.rel_path}")
         jid = self.journal.begin(KIND_REMOTE_TRASH, action.rel_path, file_id=rec.file_id,
                                  detail={"is_dir": action.is_dir})
         self.journal.phase(jid, "started")
@@ -870,7 +1242,7 @@ class SyncExecutor:
         entry_local = d.local if d else None
         r = d.remote if d else None
         rec = self.base.get(action.key)
-        fresh = _stat_or_none(local_path(self.root, action.rel_path))
+        fresh = _stat_or_none(self._at(action.rel_path))
         new = FileRecord(
             drive_id=self.drive_id, rel_path=action.rel_path,
             file_id=(r.file_id if r else (rec.file_id if rec else None)) or None,
@@ -894,6 +1266,12 @@ class SyncExecutor:
 
     def forget(self, action) -> None:
         """양쪽에서 사라진 항목의 기록만 정리한다. 파일에는 손대지 않는다."""
+        # 같은 실행의 이동이 이 자리를 새 항목의 것으로 바꿨으면 지울 기록이 이미 없다.
+        want = action.decision.base if action.decision else None
+        now = self.store.get_by_path(self.drive_id, action.rel_path)
+        if (want is not None and now is not None and want.file_id and now.file_id
+                and want.file_id != now.file_id):
+            return
         if action.is_dir:
             self.store.delete_subtree(self.drive_id, action.key)
         else:

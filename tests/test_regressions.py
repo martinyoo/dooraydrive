@@ -44,6 +44,10 @@ def test_matches_any_matches_nested_component():
     assert matches_any("a/b/c.tmp", ["*.tmp"])
     assert matches_any(".dooraysync/x", [".dooraysync/"])
     assert not matches_any("a/b/c.txt", ["*.tmp"])
+    # 폴더가 걸리면 그 안의 것도 걸린다 — 스캐너는 걸린 폴더에 들어가지 않는다.
+    for pattern in ("a/b", "*/b", "A/B", "a/b/", "a\\b"):
+        assert matches_any("a/b", [pattern]) and matches_any("a/b/c/d.txt", [pattern])
+        assert not matches_any("a/bc/d.txt", [pattern]) and not matches_any("a", [pattern])
 
 
 def test_server_name_will_differ_detects_space_trim():
